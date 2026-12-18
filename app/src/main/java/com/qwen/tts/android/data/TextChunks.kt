@@ -12,12 +12,14 @@ internal object TextChunks {
 
     fun count(text: String): Int = text.codePointCount(0, text.length)
 
-    fun split(text: String): List<String> {
+    fun split(text: String, limit: Int = CHUNK_CHARACTERS): List<String> {
+        require(limit in 2..CHUNK_CHARACTERS)
+        val minChunk = minOf(MIN_PREFERRED_CHARACTERS, limit / 3)
         require(text.isNotBlank()) { "Escribí el texto que querés generar." }
         require(count(text) <= MAX_CHARACTERS) { "El máximo por trabajo es de 20.000 caracteres." }
         // A short script keeps its prosody in one native call. The acoustic-token
         // cap remains independent: characters cannot predict the speaking rate.
-        if (count(text) <= CHUNK_CHARACTERS) return listOf(text)
+        if (count(text) <= limit) return listOf(text)
 
         val boundaries = buildList {
             paragraphs.findAll(text).forEach { add(Boundary(it.range.last + 1, 0)) }
@@ -35,19 +37,19 @@ internal object TextChunks {
         var start = 0
         while (start < text.length) {
             val remaining = text.codePointCount(start, text.length)
-            var end = if (remaining <= CHUNK_CHARACTERS) text.length else text.offsetByCodePoints(start, CHUNK_CHARACTERS)
+            var end = if (remaining <= limit) text.length else text.offsetByCodePoints(start, limit)
             if (end < text.length) {
                 val available = boundaries.filter { it.offset > start && it.offset <= end }
                 require(available.isNotEmpty()) {
-                    "Hay una palabra o dirección de más de $CHUNK_CHARACTERS caracteres. Separala antes de generar."
+                    "Hay una palabra o dirección de más de $limit caracteres. Separala antes de generar."
                 }
-                val pieces = (remaining + CHUNK_CHARACTERS - 1) / CHUNK_CHARACTERS
+                val pieces = (remaining + limit - 1) / limit
                 val target = remaining / pieces
                 // Leave enough capacity for the remaining pieces, and avoid a
                 // tiny final tail when there is room to balance the last pair.
-                val minimum = maxOf(remaining - (pieces - 1) * CHUNK_CHARACTERS,
-                    minOf(MIN_PREFERRED_CHARACTERS, target / 2))
-                val maximum = if (pieces == 2) minOf(CHUNK_CHARACTERS, remaining - MIN_PREFERRED_CHARACTERS) else CHUNK_CHARACTERS
+                val minimum = maxOf(remaining - (pieces - 1) * limit,
+                    minOf(minChunk, target / 2))
+                val maximum = if (pieces == 2) minOf(limit, remaining - minChunk) else limit
                 val minimumOffset = text.offsetByCodePoints(start, minimum)
                 val maximumOffset = text.offsetByCodePoints(start, maximum)
                 val preferred = available.filter { it.offset in minimumOffset..maximumOffset }

@@ -23,6 +23,7 @@ internal class ModelStorage(private val root: File, private val variants: List<M
     fun removalPlan(variant: ModelVariant): List<File> {
         val names = mutableListOf(variant.talker.name, "${variant.talker.name}.download")
         if (!otherTalkerPresent(variant)) names += listOf(variant.tokenizer.name, "${variant.tokenizer.name}.download")
+        variant.auxiliary.forEach { names += listOf(it.name, "${it.name}.download") }
         return names.map { file(variant, it) }.filter { it.exists() }
     }
 

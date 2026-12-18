@@ -660,6 +660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel() {
+        if (selectedVariant().alternative) return
         if (!_uiState.value.modelReady || _uiState.value.loaded || _uiState.value.busy || recorderState.value.isRecording) return
         viewModelScope.launch {
             startBusy(status = "Cargando modelo local")
@@ -706,10 +707,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (text.isEmpty() || _uiState.value.busy || recorderState.value.isRecording) return
         val originalText = _uiState.value.originalText ?: text
         val readingText = text.takeIf { it != originalText }
-        val chunks = runCatching { TextChunks.split(text).filter { it.isNotBlank() } }.getOrElse { error ->
+        val variant = selectedVariant()
+        val chunks = runCatching { TextChunks.split(text, variant.chunkLimit).filter { it.isNotBlank() } }.getOrElse { error ->
             _uiState.update { it.copy(error = error.message) }; return
         }
-        val variant = selectedVariant()
         val selectedVoice = _uiState.value.selectedVoiceId?.let { id -> voices.value.firstOrNull { it.voiceId == id } }
         if (_uiState.value.selectedVoiceId != null && selectedVoice == null) {
             _uiState.update { it.copy(error = "Seleccioná una voz disponible antes de generar.") }; return
@@ -719,7 +720,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val requestedBackend = selectedBackendOption()
         val sampling = runCatching { resolveSampling() }
             .getOrElse { error -> _uiState.update { it.copy(error = error.message) }; return }
-        val useIcl = _uiState.value.useIcl
+        val useIcl = variant.alternative || _uiState.value.useIcl
         _uiState.update { it.copy(lastResolvedSeed = sampling.seed) }
         stopAudio()
         backgroundFailure = null
@@ -770,7 +771,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     diagnostic.startSampling()
                     val sink = StreamingWavWriter(outputFile)
                     writer = sink
-                    withSynthesisEngine { native ->
+                    if (variant.alternative) {
+                        backend = "CPU"
+                        diagnostic.setBackend(backend)
+                        _uiState.update { it.copy(resultBackend = backend, resultMode = mode) }
+                        for ((index, chunk) in chunks.withIndex()) {
+                            _uiState.update { it.copy(currentChunk = index + 1,
+                                generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
+                            val start = SystemClock.elapsedRealtime()
+                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, language, threads, sampling, index)
+                            val elapsed = SystemClock.elapsedRealtime() - start
+                            sink.append(audio, 24_000)
+                            completed++
+                            nativeMillis += elapsed
+                            diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
+                            diagnostic.checkpoint()
+                        }
+                    } else withSynthesisEngine { native ->
                         val speechVoice = prepareSynthesisVoice(native, variant, selectedVoice, transcript, diagnostic) {
                             backend = native.getActiveBackendName().orEmpty().ifBlank { "Sin confirmar" }
                             diagnostic.setBackend(backend)
@@ -896,6 +913,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun alternativeAudio(
+        variant: ModelVariant, voice: VoiceProfileEntity?, transcript: String, text: String,
+        language: Int, threads: Int, sampling: ResolvedGenerationSampling, index: Int,
+    ): FloatArray = synchronized(nativeLock) {
+        if (cancelRequested.get()) throw CancellationException("Generación cancelada")
+        require(voice != null) { "Elegí una voz con audio y transcripción." }
+        require(language == SPANISH_LANGUAGE_ID || variant.id != "neu_es") { "Seleccioná Español para NeuTTS Nano." }
+        engine?.close()
+        engine = null
+        val directory = modelDirectory(variant)
+        if (index == 0) check(variant.files.all { isVerifiedModelFile(File(directory, it.name), it) }) {
+            "Verificá y repará el modelo en Ajustes."
+        }
+        val result = VoicesCpu.synthesize(variant, directory, File(voice.referenceWavPath), transcript,
+            text.trim(), threads, sampling, index, cancelRequested)
+        if (cancelRequested.get()) throw CancellationException("Generación cancelada")
+        result
+    }
+
     internal fun synthesizePreview(request: AudioPreview.Phrase, source: AudioEditorDocument? = null) {
         require(request.sourceId == source?.generation?.generationId)
         val text = request.text
@@ -926,7 +962,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val voiceId = request.referenceVoiceId ?: defaultVoiceId
                     val selectedVoice = voiceId?.let { dao.getVoice(it) ?: error("La voz de este audio no está disponible.") }
                     val originalMode = source?.generation?.cloningMode
-                    val useIcl = request.referenceVoiceId != null || (originalMode?.let { it == "icl" } ?: current.useIcl)
+                    val useIcl = variant.alternative || request.referenceVoiceId != null || (originalMode?.let { it == "icl" } ?: current.useIcl)
                     val transcript = synthesisTranscript(selectedVoice, useIcl)
                     check(request.referenceVoiceId == null || transcript.isNotBlank()) { "La referencia expresiva necesita su transcripción." }
                     check(originalMode != "icl" || transcript.isNotBlank()) { "La voz necesita su transcripción para generar otra toma." }
@@ -935,7 +971,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         engine = null
                         _uiState.update { it.copy(loaded = false, activeBackendName = null) }
                     }
-                    withSynthesisEngine { native ->
+                    val samples = if (variant.alternative) {
+                        _uiState.update { it.copy(generationPhase = "Generando la prueba") }
+                        alternativeAudio(variant, selectedVoice, transcript, text, source?.languageId ?: current.selectedLanguageId,
+                            selectedCpuThreadCount(), sampling, 0)
+                    } else withSynthesisEngine { native ->
                         val voice = prepareSynthesisVoice(native, variant, selectedVoice, transcript)
                         val params = QwenEngine.NativeParams(languageId = source?.languageId ?: current.selectedLanguageId,
                             temperature = sampling.temperature, seed = sampling.seed.toLong())
@@ -950,20 +990,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         throwIfCancelRequested(native)
                         val audio = result.audio
                         check(result.success && audio != null && audio.isNotEmpty()) { result.errorMsg ?: "El motor no produjo audio." }
-                        if (request.expression == VoiceExpression.NATURAL) {
-                            StreamingWavWriter(previewFile, result.sampleRate).use { it.append(audio, result.sampleRate) }
-                        } else {
-                            val raw = File.createTempFile("phrase-", ".wav", previewFile.parentFile)
-                            try {
-                                StreamingWavWriter(raw, result.sampleRate).use { it.append(audio, result.sampleRate) }
-                                _uiState.update { it.copy(generationPhase = "Ajustando la expresión") }
-                                ExpressionAudio.render(raw, previewFile, WaveRange(0, audio.size.toLong()), request.expression)
-                            } finally {
-                                raw.delete()
-                            }
-                        }
                         takeComplete = framesSeen < params.maxAudioTokens && audio.size < params.maxAudioTokens * 1920
                         if (!takeComplete) message = "La prueba llegó al límite de audio. Probá con un tramo más corto."
+                        audio
+                    }
+                    if (request.expression == VoiceExpression.NATURAL) {
+                        StreamingWavWriter(previewFile, 24_000).use { it.append(samples, 24_000) }
+                    } else {
+                        val raw = File.createTempFile("phrase-", ".wav", previewFile.parentFile)
+                        try {
+                            StreamingWavWriter(raw, 24_000).use { it.append(samples, 24_000) }
+                            _uiState.update { it.copy(generationPhase = "Ajustando la expresión") }
+                            ExpressionAudio.render(raw, previewFile, WaveRange(0, samples.size.toLong()), request.expression)
+                        } finally {
+                            raw.delete()
+                        }
                     }
                 }
                 resultAvailable = !cancelRequested.get()
@@ -1079,7 +1120,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val transcript = VoicePromptFiles.saveTranscript(reference, referenceText)
                         val variant = selectedVariant()
                         val embedding = File(targetDir, "speaker-${variant.id}.json")
-                        withEngineContext { native ->
+                        if (!variant.alternative) withEngineContext { native ->
                           try {
                             loadReferenceEncoder(native, variant)
                             check(native.extractSpeakerEmbedding(reference.absolutePath, embedding.absolutePath)) {
@@ -1999,18 +2040,20 @@ private fun SamplingPanel(
     onSeed: (String) -> Unit,
     onReuseSeed: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Temperatura ${formatTemperature(state.temperature)}", modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.titleSmall)
-        if (state.temperature != GenerationSampling.DEFAULT_TEMPERATURE) {
-            TextButton(onClick = { onTemperature(GenerationSampling.DEFAULT_TEMPERATURE) }, enabled = !state.busy) {
-                Text("Volver a ${formatTemperature(GenerationSampling.DEFAULT_TEMPERATURE)}")
+    if (state.selectedModelId != "cosy3") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Temperatura ${formatTemperature(state.temperature)}", modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall)
+            if (state.temperature != GenerationSampling.DEFAULT_TEMPERATURE) {
+                TextButton(onClick = { onTemperature(GenerationSampling.DEFAULT_TEMPERATURE) }, enabled = !state.busy) {
+                    Text("Volver a ${formatTemperature(GenerationSampling.DEFAULT_TEMPERATURE)}")
+                }
             }
         }
+        Slider(value = state.temperature, onValueChange = onTemperature, valueRange = 0.1f..1.5f,
+            enabled = !state.busy, modifier = Modifier.semantics { stateDescription = "Temperatura ${formatTemperature(state.temperature)}" })
+        Text("A mayor temperatura, más variación entre tomas.", style = MaterialTheme.typography.bodySmall)
     }
-    Slider(value = state.temperature, onValueChange = onTemperature, valueRange = 0.1f..1.5f,
-        enabled = !state.busy, modifier = Modifier.semantics { stateDescription = "Temperatura ${formatTemperature(state.temperature)}" })
-    Text("A mayor temperatura, más variación entre tomas.", style = MaterialTheme.typography.bodySmall)
     val invalidSeed = state.fixedSeedText.isNotEmpty() && state.fixedSeedText.toIntOrNull()?.let { it > 0 } != true
     OutlinedTextField(value = state.fixedSeedText, onValueChange = onSeed,
         label = { Text("Semilla fija") }, singleLine = true, enabled = !state.busy, isError = invalidSeed,
@@ -2125,8 +2168,9 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
     val selectedModel = QwenModel.variantById(state.selectedModelId)
     val hasTranscript = selectedVoice?.let { !transcripts[it.voiceId].isNullOrBlank() } == true
     val voiceMode = when {
+        selectedModel.alternative && !hasTranscript -> "Requiere audio y transcripción"
         selectedVoice == null -> "Voz del modelo"
-        state.useIcl && hasTranscript -> "Audio y transcripción"
+        (state.useIcl || selectedModel.alternative) && hasTranscript -> "Audio y transcripción"
         else -> "Solo timbre"
     }
     if (showReadingEditor) {
@@ -2205,9 +2249,15 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
                     onCopyReadingText = { state.resultReadingText?.let(viewModel::copyText) },
                 )
             }
-            StudioDisclosure("Opciones de generación", languageOptions.firstOrNull { it.id == state.selectedLanguageId }?.label) {
-                LanguageDropdown(state.selectedLanguageId, !state.busy, viewModel::updateLanguage)
-                if (hasTranscript) {
+            if (selectedModel.alternative) {
+                Text(if (selectedModel.id == "neu_es")
+                    "Solo español · Elegí una voz con transcripción de hasta 16 s. Escribí los números en palabras."
+                else "CosyVoice usa una voz con transcripción y detecta el idioma del texto. Probá primero una frase corta.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            StudioDisclosure("Opciones de generación", if (selectedModel.id == "cosy3") "Idioma automático" else languageOptions.firstOrNull { it.id == state.selectedLanguageId }?.label) {
+                if (selectedModel.id != "cosy3") LanguageDropdown(state.selectedLanguageId, !state.busy, viewModel::updateLanguage)
+                if (hasTranscript && !selectedModel.alternative) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Clonar con audio y transcripción", modifier = Modifier.weight(1f))
                         Switch(checked = state.useIcl, onCheckedChange = viewModel::updateUseIcl, enabled = !state.busy,
@@ -2792,7 +2842,7 @@ private fun SettingsScreen(viewModel: MainViewModel) {
         }
         StudioDisclosure("Rendimiento", "CPU · ${state.selectedCpuThreads} hilos") {
             CpuThreadOptions(state, viewModel::updateCpuThreads)
-            if (state.modelReady) {
+            if (state.modelReady && !QwenModel.variantById(state.selectedModelId).alternative) {
                 TextButton(
                     onClick = { if (state.loaded) viewModel.releaseMemory() else viewModel.loadModel() },
                     enabled = !state.busy,

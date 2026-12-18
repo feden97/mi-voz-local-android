@@ -153,6 +153,22 @@ internal class GenerationDiagnostics(
                 "Periodic samples run on an independent IO coroutine every 10 seconds, including decoder time; captureDurationMillis records their observed collection cost.",
                 "The journal is written before preparation and periodically; incomplete chunks do not imply recoverable audio.",
             )))
+        if (variant?.alternative == true) {
+            val neu = modelId == "neu_es"
+            report.getJSONObject("model").put("revision", variant.talker.url.substringAfter("/resolve/").substringBefore('/'))
+            report.put("engine", JSONObject().put("name", if (neu) "NeuTTS · llama.cpp" else "cosyvoice.cpp")
+                .put("revision", if (neu) "b8cf501a3b19f7c474770e1af8dc87d58af4f9de" else "c474ae59c11b6da54577e0268f140347ec7476ff")
+                .put("onnxRuntime", "1.24.3"))
+            report.getJSONObject("parameters").apply {
+                getJSONObject("chunking").put("maxCharactersPerChunk", variant.chunkLimit)
+                remove("maxAudioTokensPerChunk")
+                remove("secondsPerAcousticFrame")
+                remove("nativeOptimization")
+                val settings = JSONObject().put("seedMode", seedMode).put("resolvedSeed", resolvedSeed ?: JSONObject.NULL)
+                if (neu) settings.put("temperature", temperature.toDouble()).put("topK", 50).put("topP", 0.95)
+                put("sampling", settings)
+            }
+        }
     }
 
     /** Accept numeric profiling fields only; never persist native text/log output. */
@@ -417,7 +433,8 @@ internal class GenerationDiagnostics(
             if (parameters.optString("requestedBackend") == "gpu") appendLine("El motor GPU puede ejecutar algunas operaciones en CPU; su nombre no indica que todo el trabajo ocurra en GPU.")
             appendLine("Modo de voz: ${parameters.optString("cloningMode")} / idioma ${parameters.optInt("languageId")}")
             parameters.optJSONObject("sampling")?.let { sampling ->
-                appendLine("Muestreo: temperatura ${sampling.optDouble("temperature")}; semilla ${sampling.opt("resolvedSeed")}; modo ${sampling.optString("seedMode")}")
+                val temperature = if (sampling.has("temperature")) "temperatura ${sampling.optDouble("temperature")}, " else ""
+                appendLine("Muestreo: ${temperature}semilla ${sampling.opt("resolvedSeed")}, modo ${sampling.optString("seedMode")}")
             }
             appendLine("Entrada: ${parameters.optInt("inputCharacters")} caracteres / ${parameters.optInt("plannedChunks")} fragmentos previstos")
             parameters.optJSONObject("chunking")?.let {

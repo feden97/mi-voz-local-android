@@ -14,8 +14,11 @@ internal data class ModelVariant(
     val quantized: Boolean,
     val talker: ModelFile,
     val tokenizer: ModelFile,
+    val auxiliary: List<ModelFile> = emptyList(),
 ) {
-    val files: List<ModelFile> = listOf(tokenizer, talker)
+    val files: List<ModelFile> = listOf(tokenizer, talker) + auxiliary
+    val alternative get() = id == "neu_es" || id == "cosy3"
+    val chunkLimit get() = if (alternative) 160 else TextChunks.CHUNK_CHARACTERS
     val talkerName: String = talker.name
     val totalBytes: Long = files.sumOf { it.sizeBytes }
 }
@@ -109,7 +112,39 @@ internal object QwenModel {
         ),
     )
 
-    val variants = baseVariants + comparisonVariants
+    val variants = baseVariants + comparisonVariants + listOf(
+        ModelVariant(
+            id = "neu_es", displayName = "NeuTTS Nano Spanish · Q8 · experimental", storageGroup = "neu_es", quantized = true,
+            talker = ModelFile("neutts-nano-spanish-Q8_0.gguf",
+                "https://huggingface.co/aoiandroid/neutts-nano-spanish-q8-gguf/resolve/e9c7e5cbf5824c9049d2a6072c338c427a4864d4/neutts-nano-spanish-Q8_0.gguf",
+                252744416L, "137a2788aa0560c80f514468afb298f2e1c02194ef81f40c9f42fb8c14d16533"),
+            tokenizer = ModelFile("model.onnx",
+                "https://huggingface.co/aoiandroid/neuphonic-neucodec-onnx-decoder-int8-mirror/resolve/e643cf108cdb80c41e5741bf212a785d115eb79c/model.onnx",
+                312292102L, "3ddd9e56396e6029e0e948ac0255c89c803f981f23dcf4c154f50820bd74a6b3"),
+            auxiliary = listOf(
+                ModelFile("distill_neucodec_encoder.onnx",
+                "https://huggingface.co/KevinAHM/distill-neucodec-onnx/resolve/2cd5cf022b7a1e689e561f0492787768cfe8395d/onnx/distill_neucodec_encoder.onnx",
+                276970840L, "04af54f6af51a7573a8bbcfd691b4f2c68b6dbd03aef72b983cbb4e5140c3a23"),
+                ModelFile("distill_neucodec_encoder.onnx.data",
+                "https://huggingface.co/KevinAHM/distill-neucodec-onnx/resolve/2cd5cf022b7a1e689e561f0492787768cfe8395d/onnx/distill_neucodec_encoder.onnx.data",
+                241565696L, "935859ed7904671dc82da1c533b9bf2fd8bcf6d8fc702bdba5bc25c8f7329e4f"),
+            ),
+        ),
+        ModelVariant(
+            id = "cosy3", displayName = "CosyVoice 3 · 0.5B Q4 · experimental", storageGroup = "cosy3", quantized = true,
+            talker = ModelFile("CosyVoice3-2512_Q4_K_M.gguf",
+                "https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/resolve/ab01740bbbfcc059fd748163787554f7c8977e64/CosyVoice3-2512_Q4_K_M.gguf",
+                629141792L, "eb40867e270abdcde4ea958e634d5932702e16545d46336659fed9f8f462bc02"),
+            tokenizer = ModelFile("campplus.int8.onnx",
+                "https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/resolve/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx/campplus.int8.onnx",
+                8654637L, "96b05369863f6cad4a3905206bb376915c2d61af0db16508eeaf2910a0c8a80a"),
+            auxiliary = listOf(
+                ModelFile("speech_tokenizer_v3.int8.onnx",
+                "https://huggingface.co/Lourdle/Fun-CosyVoice3-0.5B-2512-GGUF/resolve/ab01740bbbfcc059fd748163787554f7c8977e64/frontend-onnx/speech_tokenizer_v3.int8.onnx",
+                244237335L, "d7caa04fbc2f54af196906469471b607ce2594b7e92ac07dddfb315103a74c72"),
+            ),
+        ),
+    )
 
     fun variantById(id: String): ModelVariant =
         variants.firstOrNull { it.id == id } ?: defaultVariant

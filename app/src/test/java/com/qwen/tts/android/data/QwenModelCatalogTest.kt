@@ -13,7 +13,7 @@ class QwenModelCatalogTest {
             assertEquals(1, group.map { it.tokenizer }.distinct().size)
             assertEquals(1, group.map { it.quantized }.distinct().size)
         }
-        assertEquals(6, QwenModel.variants.map { it.storageGroup }.distinct().size)
+        assertEquals(8, QwenModel.variants.map { it.storageGroup }.distinct().size)
         val hybrid = QwenModel.variantById("1_7b_q4_bf16_codec")
         assertEquals(QwenModel.variantById("1_7b_q4_k_m").talker, hybrid.talker)
         assertEquals(QwenModel.variantById("1_7b_bf16").tokenizer, hybrid.tokenizer)
@@ -23,7 +23,7 @@ class QwenModelCatalogTest {
 
     @Test
     fun downloadsStayOnThePinnedRuntimeFormatAndHaveIndependentHashes() {
-        val files = QwenModel.variants.flatMap { it.files }.distinct()
+        val files = QwenModel.variants.filterNot { it.alternative }.flatMap { it.files }.distinct()
         assertEquals(9, files.size) // Five talkers, four shared codecs.
         assertEquals(files.size, files.map { it.sha256 }.distinct().size)
         files.forEach { file ->
@@ -31,6 +31,34 @@ class QwenModelCatalogTest {
             assertTrue(file.url.contains("/resolve/${QwenModel.REVISION}/${file.name}"))
             assertTrue(file.sizeBytes > 0)
         }
+    }
+
+    @Test
+    fun alternativeModelsIncludeTheirEncodersAndPinnedDownloads() {
+        val models = QwenModel.variants.filter { it.alternative }
+        assertEquals(mapOf("neu_es" to 4, "cosy3" to 3), models.associate { it.id to it.files.size })
+        assertEquals(7, models.flatMap { it.files }.map { it.sha256 }.distinct().size)
+        models.forEach { model ->
+            assertEquals(model.id, model.storageGroup)
+            model.files.forEach {
+                assertTrue(it.sha256.matches(Regex("[0-9a-f]{64}")))
+                assertTrue(it.url.contains(Regex("/resolve/[0-9a-f]{40}/")))
+                assertTrue(it.url.endsWith("/" + it.name))
+                assertTrue(it.sizeBytes > 0)
+            }
+            val original = "Hola, ¿cómo estás? ".repeat(40)
+            val pieces = TextChunks.split(original, model.chunkLimit)
+            assertEquals(original, pieces.joinToString(""))
+            assertTrue(pieces.all { it.length <= 160 })
+        }
+    }
+
+    @Test
+    fun spanishPhonesUseWrittenAccentsAndDigraphs() {
+        assertEquals("ˈola, mˈundo.", SpanishPhones.convert("Hola, mundo."))
+        assertEquals("kˈeso", SpanishPhones.convert("queso"))
+        assertEquals("kafˈe", SpanishPhones.convert("café"))
+        assertEquals("nˈotʃe", SpanishPhones.convert("noche"))
     }
 
     @Test

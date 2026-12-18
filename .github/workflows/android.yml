@@ -33,6 +33,7 @@ jobs:
         run: |
           python scripts/prepare_native.py
           python scripts/prepare_asr.py
+          python scripts/prepare_voices_cpu.py
       - name: Comprobar kernel BF16 ARM en emulaciÃ³n
         run: |
           python -m pip install --target .tooling/cpu-kernel-test unicorn==2.1.4
@@ -48,7 +49,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon --max-workers=3 -Pqwen.opencl=false -Pqwen.vulkan=false :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
           python scripts/verify_native_build.py --expect-cpu-only --expect-local-asr --expect-cpu-runtime
-          python scripts/verify_apk.py app/build/outputs/apk/debug/app-debug.apk --expect-cpu-only --expect-local-asr --expect-cpu-runtime
+          python scripts/verify_apk.py app/build/outputs/apk/debug/app-debug.apk --expect-cpu-only --expect-local-asr --expect-cpu-runtime --expect-voices-cpu
       - name: Guardar APK
         uses: actions/upload-artifact@v4
         with:

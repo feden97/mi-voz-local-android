@@ -49,8 +49,8 @@ android {
         applicationId = "ar.com.mivozlocal.android"
         minSdk = 31
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.3.18"
+        versionCode = 22
+        versionName = "0.3.19"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -102,6 +102,7 @@ android {
     sourceSets {
         getByName("main") {
             jniLibs.srcDir(generatedOpenmpJniLibs.get().asFile)
+            jniLibs.srcDir(layout.buildDirectory.dir("generated/voicesCpu").get().asFile)
         }
     }
 }
