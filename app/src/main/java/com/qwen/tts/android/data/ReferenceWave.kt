@@ -17,7 +17,26 @@ internal object ReferenceWave {
     private const val RADIUS = 16
     private const val PHASES = 512
 
-    fun read16k(file: File): FloatArray = RandomAccessFile(file, "r").use { input ->
+    fun read16k(file: File): FloatArray = decode(file) { mono, rate -> resample(mono, rate) }
+
+    // Tail energy over 100 ms, approximately -46 dBFS. Only ICL uses the temporary copy.
+    fun <T> withIclReference(file: File, extract: (File) -> T): T {
+        val padded = decode(file) { mono, rate ->
+            val count = minOf(rate / 10, mono.size)
+            var energy = 0.0
+            for (i in mono.size - count until mono.size) energy += mono[i] * mono[i]
+            if (energy <= count * 0.005 * 0.005) null else mono.copyOf(mono.size + rate * 240 / 1000) to rate
+        } ?: return extract(file)
+        val copy = File.createTempFile(".icl-", ".wav", file.parentFile)
+        try {
+            StreamingWavWriter(copy, padded.second).use { it.append(padded.first, padded.second) }
+            return extract(copy)
+        } finally {
+            copy.delete()
+        }
+    }
+
+    private fun <T> decode(file: File, process: (FloatArray, Int) -> T): T = RandomAccessFile(file, "r").use { input ->
         require(input.length() in 44..MAX_BYTES) { "El audio de referencia no es válido." }
         fun id(): String = ByteArray(4).also(input::readFully).toString(Charsets.US_ASCII)
         fun uint(): Long = Integer.reverseBytes(input.readInt()).toLong() and 0xffffffffL
@@ -77,7 +96,7 @@ internal object ReferenceWave {
             }
             mono[i] = value / channels
         }
-        resample(mono, rate)
+        process(mono, rate)
     }
 
     internal fun resample(input: FloatArray, sourceRate: Int): FloatArray {

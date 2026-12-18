@@ -12,6 +12,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReferenceWaveTest {
+    @Test fun iclPadsOnlyActiveTailsAndNeverEditsTheOriginal() {
+        val wav = File.createTempFile("reference", ".wav")
+        try {
+            StreamingWavWriter(wav).use { it.append(FloatArray(24_000) { 0.03f }, 24_000) }
+            val original = wav.readBytes()
+            lateinit var copy: File
+            ReferenceWave.withIclReference(wav) { prepared ->
+                copy = prepared
+                assertTrue(copy != wav)
+                assertEquals(original.size + 5760 * 2, copy.length().toInt())
+                assertTrue(copy.readBytes().takeLast(5760 * 2).all { it == 0.toByte() })
+            }
+            assertTrue(!copy.exists())
+            assertTrue(original.contentEquals(wav.readBytes()))
+            assertThrows(IllegalStateException::class.java) {
+                ReferenceWave.withIclReference<Unit>(wav) { copy = it; error("cancelled") }
+            }
+            assertTrue(!copy.exists())
+            StreamingWavWriter(wav).use {
+                it.append(FloatArray(24_000) { i -> if (i < 20_000) 0.03f else 0f }, 24_000)
+            }
+            ReferenceWave.withIclReference(wav) { assertEquals(wav, it) }
+        } finally {
+            wav.delete()
+        }
+    }
+
     @Test fun downsamplingPreservesSpeechBandAndSuppressesAliasing() {
         fun tone(hz: Int) = FloatArray(24_000) { sin(2 * PI * hz * it / 24_000).toFloat() }
         fun rms(value: FloatArray): Double = sqrt(value.drop(64).dropLast(64).sumOf { it.toDouble() * it } / (value.size - 128))

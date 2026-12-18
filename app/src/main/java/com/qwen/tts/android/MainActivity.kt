@@ -134,6 +134,8 @@ import com.qwen.tts.android.data.ModelFile
 import com.qwen.tts.android.data.ModelVariant
 import com.qwen.tts.android.data.QwenModel
 import com.qwen.tts.android.data.VoicePromptFiles
+import com.qwen.tts.android.data.ReferenceWave
+import com.qwen.tts.android.data.CosySettings
 import com.qwen.tts.android.data.EditableWave
 import com.qwen.tts.android.data.ExpressionAudio
 import com.qwen.tts.android.data.VoiceExpression
@@ -287,6 +289,7 @@ internal data class QwenTtsUiState(
     val temperature: Float = GenerationSampling.DEFAULT_TEMPERATURE,
     val fixedSeedText: String = "",
     val lastResolvedSeed: Int? = null,
+    val cosy: CosySettings = CosySettings(),
     val useIcl: Boolean = true,
     val transcriptVoiceId: String? = null,
     val transcriptDraft: String = "",
@@ -333,6 +336,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             downloadTotalBytes = savedVariant.totalBytes,
             temperature = preferences.getFloat("temperature", GenerationSampling.DEFAULT_TEMPERATURE)
                 .takeIf { it in 0.1f..1.5f } ?: GenerationSampling.DEFAULT_TEMPERATURE,
+            cosy = CosySettings.restore(
+                preferences.getInt("cosy-steps", 3), preferences.getInt("cosy-speed", 100),
+                preferences.getString("cosy-style", null), preferences.getString("cosy-custom", null)),
             useIcl = preferences.getBoolean("use-icl", true),
             asrModelReady = transcriber.modelAvailable,
             selectedVoiceId = preferences.getString("voice-id", null),
@@ -397,6 +403,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (current.busy) return
         val original = current.originalText ?: return
         _uiState.update { it.copy(editor = TextFieldValue(original), originalText = null) }
+    }
+
+    internal fun updateCosy(value: CosySettings) {
+        if (_uiState.value.busy) return
+        preferences.edit().putInt("cosy-steps", value.steps).putInt("cosy-speed", value.speedPercent)
+            .putString("cosy-style", value.style.name).putString("cosy-custom", value.custom).apply()
+        _uiState.update { it.copy(cosy = value) }
     }
 
     fun updateTemperature(value: Float) {
@@ -718,7 +731,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val language = _uiState.value.selectedLanguageId
         val threads = selectedCpuThreadCount()
         val requestedBackend = selectedBackendOption()
-        val sampling = runCatching { resolveSampling() }
+        val cosy = _uiState.value.cosy
+        val sampling = runCatching {
+            if (variant.alternative) cosy.instruction()
+            resolveSampling()
+        }
             .getOrElse { error -> _uiState.update { it.copy(error = error.message) }; return }
         val useIcl = variant.alternative || _uiState.value.useIcl
         _uiState.update { it.copy(lastResolvedSeed = sampling.seed) }
@@ -761,7 +778,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         visibilityProvider = { GenerationRuntime.isUiVisible },
                         foregroundServiceProvider = { GenerationRuntime.foregroundServiceActive },
                         requestedBackend = requestedBackend.id, temperature = sampling.temperature,
-                        resolvedSeed = sampling.seed, seedMode = sampling.seedMode)
+                        resolvedSeed = sampling.seed, seedMode = sampling.seedMode, cosy = cosy)
                     val diagnostic = requireNotNull(diagnostics)
                     diagnostic.noteExecution(background)
                     diagnostic.capture("before_preparation", true)
@@ -779,12 +796,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(currentChunk = index + 1,
                                 generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
                             val start = SystemClock.elapsedRealtime()
-                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index)
+                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy)
                             val elapsed = SystemClock.elapsedRealtime() - start
                             sink.append(audio, 24_000)
                             completed++
                             nativeMillis += elapsed
                             diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
+                            diagnostic.nativeDetails(index + 1, sampling.seedForChunk(index).toLong(), null)
                             diagnostic.checkpoint()
                         }
                     } else withSynthesisEngine { native ->
@@ -915,7 +933,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun alternativeAudio(
         variant: ModelVariant, voice: VoiceProfileEntity?, transcript: String, text: String,
-        threads: Int, sampling: ResolvedGenerationSampling, index: Int,
+        threads: Int, sampling: ResolvedGenerationSampling, index: Int, cosy: CosySettings,
     ): FloatArray = synchronized(nativeLock) {
         if (cancelRequested.get()) throw CancellationException("Generación cancelada")
         require(voice != null) { "Elegí una voz con audio y transcripción." }
@@ -926,7 +944,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "Verificá y repará el modelo en Ajustes."
         }
         val result = VoicesCpu.synthesize(variant, directory, File(voice.referenceWavPath), transcript,
-            text.trim(), threads, sampling, index, cancelRequested)
+            text.trim(), threads, sampling, index, cancelRequested, cosy)
         if (cancelRequested.get()) throw CancellationException("Generación cancelada")
         result
     }
@@ -949,7 +967,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(previewMessage = "Elegí y descargá $model en Estudio antes de generar.") }
             return
         }
-        val sampling = runCatching { resolveSampling() }.getOrElse { error ->
+        val sampling = runCatching {
+            if (variant.alternative) current.cosy.instruction()
+            resolveSampling()
+        }.getOrElse { error ->
             _uiState.update { it.copy(previewMessage = error.message) }
             return
         }
@@ -977,7 +998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val samples = if (variant.alternative) {
                         _uiState.update { it.copy(generationPhase = "Generando la prueba") }
                         alternativeAudio(variant, selectedVoice, transcript, text,
-                            selectedCpuThreadCount(), sampling, 0)
+                            selectedCpuThreadCount(), sampling, 0, current.cosy)
                     } else withSynthesisEngine { native ->
                         val voice = prepareSynthesisVoice(native, variant, selectedVoice, transcript)
                         val params = QwenEngine.NativeParams(languageId = source?.languageId ?: current.selectedLanguageId,
@@ -1558,8 +1579,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(status = "Preparando ICL: audio y transcripción") }
         val pending = File(prompt.parentFile, ".${prompt.name}.${UUID.randomUUID()}.tmp")
         try {
-            check(native.extractIclPrompt(reference.absolutePath, transcript, pending.absolutePath)) {
-                native.getLastError() ?: "No se pudo crear el prompt ICL. Revisá la transcripción y el audio."
+            ReferenceWave.withIclReference(reference) { prepared ->
+                check(native.extractIclPrompt(prepared.absolutePath, transcript, pending.absolutePath)) {
+                    native.getLastError() ?: "No se pudo crear el prompt ICL. Revisá la transcripción y el audio."
+                }
             }
             check(pending.isFile && pending.length() > 0L) { "El prompt ICL quedó vacío." }
             check(pending.renameTo(prompt)) { "No se pudo guardar el prompt ICL." }
@@ -2253,7 +2276,10 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
                 )
             }
             if (selectedModel.alternative) {
-                Text("CosyVoice usa una voz con transcripción y detecta el idioma del texto. Probá primero una frase corta.",
+                StudioDisclosure("Voz y velocidad", state.cosy.summary) {
+                    CosyControls(state.cosy, !state.busy, viewModel::updateCosy)
+                }
+                Text("CosyVoice detecta el idioma. Usá una voz con transcripción.",
                     style = MaterialTheme.typography.bodySmall)
             }
             StudioDisclosure("Opciones de generación", if (selectedModel.id == "cosy3") "Idioma automático" else languageOptions.firstOrNull { it.id == state.selectedLanguageId }?.label) {

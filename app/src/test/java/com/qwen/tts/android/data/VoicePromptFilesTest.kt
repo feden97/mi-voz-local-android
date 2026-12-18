@@ -46,6 +46,23 @@ class VoicePromptFilesTest {
     }
 
     @Test
+    fun cosyCacheTracksAudioTranscriptAndEncoder() {
+        val wav = File(temp.newFolder(), "reference.wav").apply { writeText("reference") }
+        val model = QwenModel.variantById("cosy3")
+        val first = VoicePromptFiles.cosyFile(wav, model, "Hola").apply { writeText("cache") }
+        assertEquals(first, VoicePromptFiles.cosyFile(wav, model, " Hola "))
+        assertNotEquals(first, VoicePromptFiles.cosyFile(wav, model, "Hola."))
+        val changed = model.copy(tokenizer = model.tokenizer.copy(sha256 = "0".repeat(64)))
+        assertNotEquals(first, VoicePromptFiles.cosyFile(wav, changed, "Hola"))
+        wav.writeText("changed")
+        assertNotEquals(first, VoicePromptFiles.cosyFile(wav, model, "Hola"))
+        val old = File(wav.parentFile, "icl-v1-test.json").apply { writeText("old") }
+        VoicePromptFiles.saveTranscript(wav, "Chau")
+        assertFalse(first.exists())
+        assertFalse(old.exists())
+    }
+
+    @Test
     fun rejectsInvalidTextAndPathComponentsWithoutTouchingSavedTranscript() {
         val wav = File(temp.newFolder(), "reference.wav")
         VoicePromptFiles.saveTranscript(wav, "Texto válido")

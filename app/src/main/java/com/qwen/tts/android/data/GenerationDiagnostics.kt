@@ -45,6 +45,7 @@ internal class GenerationDiagnostics(
     temperature: Float = 0.9f,
     resolvedSeed: Int? = null,
     seedMode: String = "random_per_job",
+    cosy: CosySettings = CosySettings(),
 ) {
     private val app = context.applicationContext
     private val started = SystemClock.elapsedRealtime()
@@ -165,6 +166,9 @@ internal class GenerationDiagnostics(
                 remove("nativeOptimization")
                 val settings = JSONObject().put("seedMode", seedMode).put("resolvedSeed", resolvedSeed ?: JSONObject.NULL)
                 put("sampling", settings)
+                put("diffusionSteps", cosy.steps)
+                put("speedPercent", cosy.speedPercent)
+                put("style", cosy.style.label) // Keep custom instructions private.
             }
         }
     }
@@ -430,6 +434,9 @@ internal class GenerationDiagnostics(
             if (parameters.has("requestedBackend")) appendLine("Motor solicitado: ${parameters.optString("requestedBackend")}")
             if (parameters.optString("requestedBackend") == "gpu") appendLine("El motor GPU puede ejecutar algunas operaciones en CPU; su nombre no indica que todo el trabajo ocurra en GPU.")
             appendLine("Modo de voz: ${parameters.optString("cloningMode")} / idioma ${parameters.optInt("languageId")}")
+            if (parameters.has("diffusionSteps")) {
+                appendLine("CosyVoice · ${parameters.optInt("diffusionSteps")} pasos · ${parameters.optString("style")} · ${parameters.optInt("speedPercent")}%")
+            }
             parameters.optJSONObject("sampling")?.let { sampling ->
                 val temperature = if (sampling.has("temperature")) "temperatura ${sampling.optDouble("temperature")}, " else ""
                 appendLine("Muestreo: ${temperature}semilla ${sampling.opt("resolvedSeed")}, modo ${sampling.optString("seedMode")}")
