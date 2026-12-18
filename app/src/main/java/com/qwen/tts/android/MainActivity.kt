@@ -779,7 +779,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(currentChunk = index + 1,
                                 generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
                             val start = SystemClock.elapsedRealtime()
-                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, language, threads, sampling, index)
+                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index)
                             val elapsed = SystemClock.elapsedRealtime() - start
                             sink.append(audio, 24_000)
                             completed++
@@ -915,11 +915,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun alternativeAudio(
         variant: ModelVariant, voice: VoiceProfileEntity?, transcript: String, text: String,
-        language: Int, threads: Int, sampling: ResolvedGenerationSampling, index: Int,
+        threads: Int, sampling: ResolvedGenerationSampling, index: Int,
     ): FloatArray = synchronized(nativeLock) {
         if (cancelRequested.get()) throw CancellationException("Generación cancelada")
         require(voice != null) { "Elegí una voz con audio y transcripción." }
-        require(language == SPANISH_LANGUAGE_ID || variant.id != "neu_es") { "Seleccioná Español para NeuTTS Nano." }
         engine?.close()
         engine = null
         val directory = modelDirectory(variant)
@@ -941,8 +940,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clearPreview()
         val recordedModelId = source?.generation?.modelId
         val variant = if (recordedModelId == null) selectedVariant() else QwenModel.variants.firstOrNull { it.id == recordedModelId }
-        if (variant == null || !isModelReady(variant)) {
-            val model = variant?.displayName ?: source?.generation?.modelName ?: "el modelo de esta grabación"
+        if (variant == null) {
+            _uiState.update { it.copy(previewMessage = "El modelo original ya no está disponible. Reutilizá el texto en Estudio con otro modelo.") }
+            return
+        }
+        if (!isModelReady(variant)) {
+            val model = variant.displayName
             _uiState.update { it.copy(previewMessage = "Elegí y descargá $model en Estudio antes de generar.") }
             return
         }
@@ -973,7 +976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val samples = if (variant.alternative) {
                         _uiState.update { it.copy(generationPhase = "Generando la prueba") }
-                        alternativeAudio(variant, selectedVoice, transcript, text, source?.languageId ?: current.selectedLanguageId,
+                        alternativeAudio(variant, selectedVoice, transcript, text,
                             selectedCpuThreadCount(), sampling, 0)
                     } else withSynthesisEngine { native ->
                         val voice = prepareSynthesisVoice(native, variant, selectedVoice, transcript)
@@ -2250,9 +2253,7 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
                 )
             }
             if (selectedModel.alternative) {
-                Text(if (selectedModel.id == "neu_es")
-                    "Solo español · Elegí una voz con transcripción de hasta 16 s. Escribí los números en palabras."
-                else "CosyVoice usa una voz con transcripción y detecta el idioma del texto. Probá primero una frase corta.",
+                Text("CosyVoice usa una voz con transcripción y detecta el idioma del texto. Probá primero una frase corta.",
                     style = MaterialTheme.typography.bodySmall)
             }
             StudioDisclosure("Opciones de generación", if (selectedModel.id == "cosy3") "Idioma automático" else languageOptions.firstOrNull { it.id == state.selectedLanguageId }?.label) {

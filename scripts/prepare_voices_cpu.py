@@ -1,4 +1,4 @@
-"""Build the two optional ARM64 runtimes without linking to Qwen's GGML."""
+"""Build CosyVoice for ARM64 without linking to Qwen's GGML."""
 from pathlib import Path
 import hashlib
 import os

@@ -21,7 +21,7 @@ try {
     python scripts/prepare_asr.py
     if ($LASTEXITCODE -ne 0) { throw 'No se pudieron preparar las fuentes del transcriptor local.' }
     python scripts/prepare_voices_cpu.py
-    if ($LASTEXITCODE -ne 0) { throw 'No se pudieron preparar NeuTTS y CosyVoice.' }
+    if ($LASTEXITCODE -ne 0) { throw 'No se pudieron preparar CosyVoice.' }
     $tasks = @(':app:assembleDebug')
     if (!$SkipChecks) { $tasks = @(':app:testDebugUnitTest', ':app:lintDebug') + $tasks }
     # Keep -CpuOnly accepted for existing callers; all builds are CPU-only now.

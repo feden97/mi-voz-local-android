@@ -154,10 +154,9 @@ internal class GenerationDiagnostics(
                 "The journal is written before preparation and periodically; incomplete chunks do not imply recoverable audio.",
             )))
         if (variant?.alternative == true) {
-            val neu = modelId == "neu_es"
             report.getJSONObject("model").put("revision", variant.talker.url.substringAfter("/resolve/").substringBefore('/'))
-            report.put("engine", JSONObject().put("name", if (neu) "NeuTTS · llama.cpp" else "cosyvoice.cpp")
-                .put("revision", if (neu) "b8cf501a3b19f7c474770e1af8dc87d58af4f9de" else "c474ae59c11b6da54577e0268f140347ec7476ff")
+            report.put("engine", JSONObject().put("name", "cosyvoice.cpp")
+                .put("revision", "c474ae59c11b6da54577e0268f140347ec7476ff")
                 .put("onnxRuntime", "1.24.3"))
             report.getJSONObject("parameters").apply {
                 getJSONObject("chunking").put("maxCharactersPerChunk", variant.chunkLimit)
@@ -165,7 +164,6 @@ internal class GenerationDiagnostics(
                 remove("secondsPerAcousticFrame")
                 remove("nativeOptimization")
                 val settings = JSONObject().put("seedMode", seedMode).put("resolvedSeed", resolvedSeed ?: JSONObject.NULL)
-                if (neu) settings.put("temperature", temperature.toDouble()).put("topK", 50).put("topP", 0.95)
                 put("sampling", settings)
             }
         }

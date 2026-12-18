@@ -17,7 +17,7 @@ internal data class ModelVariant(
     val auxiliary: List<ModelFile> = emptyList(),
 ) {
     val files: List<ModelFile> = listOf(tokenizer, talker) + auxiliary
-    val alternative get() = id == "neu_es" || id == "cosy3"
+    val alternative get() = id == "cosy3"
     val chunkLimit get() = if (alternative) 160 else TextChunks.CHUNK_CHARACTERS
     val talkerName: String = talker.name
     val totalBytes: Long = files.sumOf { it.sizeBytes }
@@ -113,23 +113,6 @@ internal object QwenModel {
     )
 
     val variants = baseVariants + comparisonVariants + listOf(
-        ModelVariant(
-            id = "neu_es", displayName = "NeuTTS Nano Spanish · Q8 · experimental", storageGroup = "neu_es", quantized = true,
-            talker = ModelFile("neutts-nano-spanish-Q8_0.gguf",
-                "https://huggingface.co/aoiandroid/neutts-nano-spanish-q8-gguf/resolve/e9c7e5cbf5824c9049d2a6072c338c427a4864d4/neutts-nano-spanish-Q8_0.gguf",
-                252744416L, "137a2788aa0560c80f514468afb298f2e1c02194ef81f40c9f42fb8c14d16533"),
-            tokenizer = ModelFile("model.onnx",
-                "https://huggingface.co/aoiandroid/neuphonic-neucodec-onnx-decoder-int8-mirror/resolve/e643cf108cdb80c41e5741bf212a785d115eb79c/model.onnx",
-                312292102L, "3ddd9e56396e6029e0e948ac0255c89c803f981f23dcf4c154f50820bd74a6b3"),
-            auxiliary = listOf(
-                ModelFile("distill_neucodec_encoder.onnx",
-                "https://huggingface.co/KevinAHM/distill-neucodec-onnx/resolve/2cd5cf022b7a1e689e561f0492787768cfe8395d/onnx/distill_neucodec_encoder.onnx",
-                276970840L, "04af54f6af51a7573a8bbcfd691b4f2c68b6dbd03aef72b983cbb4e5140c3a23"),
-                ModelFile("distill_neucodec_encoder.onnx.data",
-                "https://huggingface.co/KevinAHM/distill-neucodec-onnx/resolve/2cd5cf022b7a1e689e561f0492787768cfe8395d/onnx/distill_neucodec_encoder.onnx.data",
-                241565696L, "935859ed7904671dc82da1c533b9bf2fd8bcf6d8fc702bdba5bc25c8f7329e4f"),
-            ),
-        ),
         ModelVariant(
             id = "cosy3", displayName = "CosyVoice 3 · 0.5B Q4 · experimental", storageGroup = "cosy3", quantized = true,
             talker = ModelFile("CosyVoice3-2512_Q4_K_M.gguf",
