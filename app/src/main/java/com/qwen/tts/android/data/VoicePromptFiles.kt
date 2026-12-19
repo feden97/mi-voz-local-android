@@ -57,7 +57,7 @@ internal object VoicePromptFiles {
     }
 
     fun cosyFile(referenceWav: File, model: ModelVariant, transcript: String): File {
-        require(model.alternative)
+        require(model.cosy)
         val digest = MessageDigest.getInstance("SHA-256")
         for (file in model.files) digest.update(file.sha256.toByteArray())
         digest.update(normalize(transcript).toByteArray())

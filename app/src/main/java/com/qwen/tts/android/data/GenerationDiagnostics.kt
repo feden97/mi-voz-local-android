@@ -156,19 +156,29 @@ internal class GenerationDiagnostics(
             )))
         if (variant?.alternative == true) {
             report.getJSONObject("model").put("revision", variant.talker.url.substringAfter("/resolve/").substringBefore('/'))
-            report.put("engine", JSONObject().put("name", "cosyvoice.cpp")
-                .put("revision", "c474ae59c11b6da54577e0268f140347ec7476ff")
-                .put("onnxRuntime", "1.24.3"))
-            report.getJSONObject("parameters").apply {
-                getJSONObject("chunking").put("maxCharactersPerChunk", variant.chunkLimit)
-                remove("maxAudioTokensPerChunk")
-                remove("secondsPerAcousticFrame")
-                remove("nativeOptimization")
-                val settings = JSONObject().put("seedMode", seedMode).put("resolvedSeed", resolvedSeed ?: JSONObject.NULL)
-                put("sampling", settings)
-                put("diffusionSteps", cosy.steps)
-                put("speedPercent", cosy.speedPercent)
-                put("style", cosy.style.label) // Keep custom instructions private.
+            if (variant.llama) {
+                report.put("engine", JSONObject().put("name", "llama.cpp")
+                    .put("revision", "b8cf501a3b19f7c474770e1af8dc87d58af4f9de"))
+                report.getJSONObject("parameters").apply {
+                    getJSONObject("chunking").put("maxCharactersPerChunk", variant.chunkLimit)
+                    remove("nativeOptimization")
+                    getJSONObject("sampling").remove("vocoderLeftContextSeconds")
+                }
+            } else {
+                report.put("engine", JSONObject().put("name", "cosyvoice.cpp")
+                    .put("revision", "c474ae59c11b6da54577e0268f140347ec7476ff")
+                    .put("onnxRuntime", "1.24.3"))
+                report.getJSONObject("parameters").apply {
+                    getJSONObject("chunking").put("maxCharactersPerChunk", variant.chunkLimit)
+                    remove("maxAudioTokensPerChunk")
+                    remove("secondsPerAcousticFrame")
+                    remove("nativeOptimization")
+                    val settings = JSONObject().put("seedMode", seedMode).put("resolvedSeed", resolvedSeed ?: JSONObject.NULL)
+                    put("sampling", settings)
+                    put("diffusionSteps", cosy.steps)
+                    put("speedPercent", cosy.speedPercent)
+                    put("style", cosy.style.label) // Keep custom instructions private.
+                }
             }
         }
     }

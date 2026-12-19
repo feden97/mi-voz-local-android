@@ -17,7 +17,9 @@ internal data class ModelVariant(
     val auxiliary: List<ModelFile> = emptyList(),
 ) {
     val files: List<ModelFile> = listOf(tokenizer, talker) + auxiliary
-    val alternative get() = id == "cosy3"
+    val cosy get() = id == "cosy3"
+    val llama get() = id == "llama17q4"
+    val alternative get() = cosy || llama
     val chunkLimit get() = if (alternative) 160 else TextChunks.CHUNK_CHARACTERS
     val talkerName: String = talker.name
     val totalBytes: Long = files.sumOf { it.sizeBytes }
@@ -112,7 +114,19 @@ internal object QwenModel {
         ),
     )
 
+    private const val LLAMA_BASE = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF/resolve/5d51923072c335defc0c3ba0139d5f84d575bc9b"
+    private const val LLAMA_MODEL = "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf"
+    private const val LLAMA_AUDIO = "mmproj-Qwen3-TTS-12Hz-1.7B-Base-bf16.gguf"
+
     val variants = baseVariants + comparisonVariants + listOf(
+        ModelVariant(
+            id = "llama17q4", displayName = "Qwen 1.7B Q4 · llama.cpp · experimental",
+            storageGroup = "llama17q4", quantized = true,
+            talker = ModelFile(LLAMA_MODEL, "$LLAMA_BASE/$LLAMA_MODEL",
+                1035971392L, "313d29d9a219529acdb7a656745311f0ea532a3b5504f413ae2150ec23a8a691"),
+            tokenizer = ModelFile(LLAMA_AUDIO, "$LLAMA_BASE/$LLAMA_AUDIO",
+                840288032L, "7b546af3ea07ee0a0db4233164a34e709a779e3940479217f25533c6ce89f8f2"),
+        ),
         ModelVariant(
             id = "cosy3", displayName = "CosyVoice 3 · 0.5B Q4 · experimental", storageGroup = "cosy3", quantized = true,
             talker = ModelFile("CosyVoice3-2512_Q4_K_M.gguf",

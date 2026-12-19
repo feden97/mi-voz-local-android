@@ -20,12 +20,16 @@ internal object ReferenceWave {
     fun read16k(file: File): FloatArray = decode(file) { mono, rate -> resample(mono, rate) }
 
     // Tail energy over 100 ms, approximately -46 dBFS. Only ICL uses the temporary copy.
-    fun <T> withIclReference(file: File, extract: (File) -> T): T {
+    fun <T> withIclReference(file: File, maxSeconds: Int? = null, extract: (File) -> T): T {
         val padded = decode(file) { mono, rate ->
             val count = minOf(rate / 10, mono.size)
             var energy = 0.0
             for (i in mono.size - count until mono.size) energy += mono[i] * mono[i]
-            if (energy <= count * 0.005 * 0.005) null else mono.copyOf(mono.size + rate * 240 / 1000) to rate
+            val extra = rate * 240 / 1000
+            // llama.cpp drops the reference codes above 30 seconds. Never trim the user's words.
+            if (energy <= count * 0.005 * 0.005 || (maxSeconds != null && mono.size + extra > rate * maxSeconds)) {
+                null
+            } else mono.copyOf(mono.size + extra) to rate
         } ?: return extract(file)
         val copy = File.createTempFile(".icl-", ".wav", file.parentFile)
         try {

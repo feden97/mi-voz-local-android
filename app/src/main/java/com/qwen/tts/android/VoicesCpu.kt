@@ -24,7 +24,7 @@ internal object VoicesCpu {
         variant: ModelVariant, directory: File, reference: File, transcript: String,
         line: String, threads: Int, sampling: ResolvedGenerationSampling, index: Int, cancelled: AtomicBoolean, settings: CosySettings,
     ): FloatArray {
-        check(variant.alternative)
+        check(variant.cosy)
         require(transcript.isNotBlank()) { "Agregá la transcripción de la voz en Opciones de generación." }
         val instruction = settings.instruction()
         val cache = VoicePromptFiles.cosyFile(reference, variant, transcript)

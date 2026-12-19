@@ -7,6 +7,11 @@ La licencia original se conserva íntegra en `LICENSE`.
 - App original: https://github.com/Danmoreng/qwen3-tts-android
 - Motor nativo: https://github.com/Danmoreng/qwen3-tts.cpp,
   revisión `4562731dc612cb87b4cd1eedac275a17d1078773`, MIT.
+- Motor experimental Qwen de llama.cpp, https://github.com/ggml-org/llama.cpp,
+  revisión `b8cf501a3b19f7c474770e1af8dc87d58af4f9de`, MIT.
+  Conversión con codificador de referencia para ICL, Apache 2.0, descarga opcional
+  desde https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF
+  revisión `5d51923072c335defc0c3ba0139d5f84d575bc9b`.
 - GGML: https://github.com/ggml-org/ggml,
   revisión `eced84c86f8b012c752c016f7fe789adea168e1e`, MIT.
 - Transcriptor local whisper.cpp: https://github.com/ggml-org/whisper.cpp,

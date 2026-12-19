@@ -733,7 +733,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val requestedBackend = selectedBackendOption()
         val cosy = _uiState.value.cosy
         val sampling = runCatching {
-            if (variant.alternative) cosy.instruction()
+            if (variant.cosy) cosy.instruction()
             resolveSampling()
         }
             .getOrElse { error -> _uiState.update { it.copy(error = error.message) }; return }
@@ -796,7 +796,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update { it.copy(currentChunk = index + 1,
                                 generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
                             val start = SystemClock.elapsedRealtime()
-                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy)
+                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy, language)
                             val elapsed = SystemClock.elapsedRealtime() - start
                             sink.append(audio, 24_000)
                             completed++
@@ -933,7 +933,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun alternativeAudio(
         variant: ModelVariant, voice: VoiceProfileEntity?, transcript: String, text: String,
-        threads: Int, sampling: ResolvedGenerationSampling, index: Int, cosy: CosySettings,
+        threads: Int, sampling: ResolvedGenerationSampling, index: Int, cosy: CosySettings, language: Int,
     ): FloatArray = synchronized(nativeLock) {
         if (cancelRequested.get()) throw CancellationException("Generación cancelada")
         require(voice != null) { "Elegí una voz con audio y transcripción." }
@@ -943,7 +943,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (index == 0) check(variant.files.all { isVerifiedModelFile(File(directory, it.name), it) }) {
             "Verificá y repará el modelo en Ajustes."
         }
-        val result = VoicesCpu.synthesize(variant, directory, File(voice.referenceWavPath), transcript,
+        val result = if (variant.llama) {
+            LlamaTts.synthesize(variant, directory, File(voice.referenceWavPath), transcript, text,
+                language, threads, sampling, index, cancelRequested)
+        } else VoicesCpu.synthesize(variant, directory, File(voice.referenceWavPath), transcript,
             text.trim(), threads, sampling, index, cancelRequested, cosy)
         if (cancelRequested.get()) throw CancellationException("Generación cancelada")
         result
@@ -968,7 +971,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val sampling = runCatching {
-            if (variant.alternative) current.cosy.instruction()
+            if (variant.cosy) current.cosy.instruction()
             resolveSampling()
         }.getOrElse { error ->
             _uiState.update { it.copy(previewMessage = error.message) }
@@ -998,7 +1001,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val samples = if (variant.alternative) {
                         _uiState.update { it.copy(generationPhase = "Generando la prueba") }
                         alternativeAudio(variant, selectedVoice, transcript, text,
-                            selectedCpuThreadCount(), sampling, 0, current.cosy)
+                            selectedCpuThreadCount(), sampling, 0, current.cosy, source?.languageId ?: current.selectedLanguageId)
                     } else withSynthesisEngine { native ->
                         val voice = prepareSynthesisVoice(native, variant, selectedVoice, transcript)
                         val params = QwenEngine.NativeParams(languageId = source?.languageId ?: current.selectedLanguageId,
@@ -2275,7 +2278,11 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
                     onCopyReadingText = { state.resultReadingText?.let(viewModel::copyText) },
                 )
             }
-            if (selectedModel.alternative) {
+            if (selectedModel.llama) {
+                Text("llama.cpp usa audio y transcripción. Elegí el idioma del texto y probá una frase corta.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            if (selectedModel.cosy) {
                 StudioDisclosure("Voz y velocidad", state.cosy.summary) {
                     CosyControls(state.cosy, !state.busy, viewModel::updateCosy)
                 }
@@ -2640,6 +2647,10 @@ private fun VoicesScreen(viewModel: MainViewModel) {
 private fun HistoryScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit, onReuse: () -> Unit) {
     val state by viewModel.uiState.collectAsState()
     val generations by viewModel.generations.collectAsState()
+    var comparison by remember { mutableStateOf<GenerationEntity?>(null) }
+    comparison?.let { first ->
+        CompareTakes(first, generations, viewModel, onClose = { comparison = null })
+    }
     var pendingExport by remember { mutableStateOf<GenerationEntity?>(null) }
     var pendingReport by remember { mutableStateOf<String?>(null) }
     val reportJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -2708,6 +2719,13 @@ private fun HistoryScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit,
                             Icon(Icons.Default.MoreVert, contentDescription = "Más")
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(text = { Text("Comparar a ciegas") },
+                                enabled = !state.busy && generations.size >= 2,
+                                onClick = {
+                                    menuExpanded = false
+                                    viewModel.stopAudio()
+                                    comparison = generation
+                                })
                             DropdownMenuItem(text = { Text(if (generation.editLabel == null) "Copiar texto original" else "Copiar texto de origen") },
                                 onClick = { menuExpanded = false; viewModel.copyText(generation.text) })
                             generation.readingText?.let { readingText ->
@@ -3161,10 +3179,10 @@ private fun formatDuration(milliseconds: Long): String {
     return if (minutes > 0L) "%d:%02d".format(Locale.US, minutes, seconds) else "%ds".format(Locale.US, seconds)
 }
 
-private fun formatSeconds(seconds: Double): String =
+internal fun formatSeconds(seconds: Double): String =
     "%.1fs".format(Locale.US, seconds.coerceAtLeast(0.0))
 
-private fun formatDate(epochMillis: Long): String {
+internal fun formatDate(epochMillis: Long): String {
     val date = java.text.SimpleDateFormat("dd.MM. HH:mm", Locale.getDefault())
     return date.format(java.util.Date(epochMillis))
 }

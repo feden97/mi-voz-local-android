@@ -13,7 +13,7 @@ class QwenModelCatalogTest {
             assertEquals(1, group.map { it.tokenizer }.distinct().size)
             assertEquals(1, group.map { it.quantized }.distinct().size)
         }
-        assertEquals(7, QwenModel.variants.map { it.storageGroup }.distinct().size)
+        assertEquals(8, QwenModel.variants.map { it.storageGroup }.distinct().size)
         val hybrid = QwenModel.variantById("1_7b_q4_bf16_codec")
         assertEquals(QwenModel.variantById("1_7b_q4_k_m").talker, hybrid.talker)
         assertEquals(QwenModel.variantById("1_7b_bf16").tokenizer, hybrid.tokenizer)
@@ -36,8 +36,8 @@ class QwenModelCatalogTest {
     @Test
     fun alternativeModelsIncludeTheirEncodersAndPinnedDownloads() {
         val models = QwenModel.variants.filter { it.alternative }
-        assertEquals(mapOf("cosy3" to 3), models.associate { it.id to it.files.size })
-        assertEquals(3, models.flatMap { it.files }.map { it.sha256 }.distinct().size)
+        assertEquals(mapOf("cosy3" to 3, "llama17q4" to 2), models.associate { it.id to it.files.size })
+        assertEquals(5, models.flatMap { it.files }.map { it.sha256 }.distinct().size)
         models.forEach { model ->
             assertEquals(model.id, model.storageGroup)
             model.files.forEach {

@@ -16,6 +16,7 @@ class ReferenceWaveTest {
         val wav = File.createTempFile("reference", ".wav")
         try {
             StreamingWavWriter(wav).use { it.append(FloatArray(24_000) { 0.03f }, 24_000) }
+            ReferenceWave.withIclReference(wav, maxSeconds = 1) { assertEquals(wav, it) }
             val original = wav.readBytes()
             lateinit var copy: File
             ReferenceWave.withIclReference(wav) { prepared ->

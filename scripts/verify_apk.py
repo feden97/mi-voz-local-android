@@ -184,6 +184,9 @@ def main() -> None:
         assert archive.testzip() is None, "APK CRC verification failed"
         exported = elf_exports(archive.read("lib/arm64-v8a/libqwen3_tts_jni.so"))
         if args.expect_voices_cpu:
+            llama = archive.read("lib/arm64-v8a/libllama_tts_cpu.so")
+            assert "Java_com_qwen_tts_android_LlamaTts_render" in elf_exports(llama)
+            assert not any("ggml" in lib for lib in elf_needed(llama)), "llama.cpp must isolate GGML"
             bridge = archive.read("lib/arm64-v8a/libvoices_cpu.so")
             assert "Java_com_qwen_tts_android_VoicesCpu_render" in elf_exports(bridge), "Missing alternative JNI bridge"
             assert "lib/arm64-v8a/libonnxruntime.so" in archive.namelist(), "Missing ONNX Runtime"

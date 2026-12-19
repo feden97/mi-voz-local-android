@@ -55,8 +55,9 @@ run("cmake", "-G", "Ninja", "-S", "scripts/voices_cpu", "-B", binary,
     f"-DCMAKE_TOOLCHAIN_FILE={NDK}/build/cmake/android.toolchain.cmake",
     "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-31", "-DANDROID_STL=c++_static",
     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", "-DCMAKE_BUILD_TYPE=Release")
-run("cmake", "--build", binary, "--target", "voices_cpu", "-j", "3")
+run("cmake", "--build", binary, "--target", "voices_cpu", "llama_tts_cpu", "-j", "3")
 out.mkdir(parents=True, exist_ok=True)
-run(NDK / f"toolchains/llvm/prebuilt/{host}/bin/llvm-strip{exe}", "--strip-unneeded",
-    binary / "libvoices_cpu.so", "-o", out / "libvoices_cpu.so")
+for library in ("libvoices_cpu.so", "libllama_tts_cpu.so"):
+    run(NDK / f"toolchains/llvm/prebuilt/{host}/bin/llvm-strip{exe}", "--strip-unneeded",
+        binary / library, "-o", out / library)
 shutil.copyfile("build/ort/jni/arm64-v8a/libonnxruntime.so", out / "libonnxruntime.so")
