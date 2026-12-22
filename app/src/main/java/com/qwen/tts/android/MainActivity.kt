@@ -283,6 +283,8 @@ internal data class QwenTtsUiState(
     val resultChunks: Int = 0,
     val plannedChunks: Int = 0,
     val currentChunk: Int = 0,
+    val narration: Boolean = false,
+    val onnxAvailable: Boolean = false,
     val backgroundGenerationEnabled: Boolean = true,
     val supportsCloning: Boolean? = null,
     val speakerEmbeddingDim: Int = 0,
@@ -308,6 +310,7 @@ internal data class QwenTtsUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val modelDir = File(application.filesDir, "qwen3-tts-models")
+    private val onnxFile = File(application.filesDir, Narration.decoder.name)
     private val voiceDir = File(application.filesDir, "voices")
     private val generationDir = File(application.filesDir, "generations")
     private val previewFile = File(application.cacheDir, "studio-preview.wav")
@@ -331,6 +334,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         QwenTtsUiState(
             selectedModelId = savedVariant.id,
             selectedBackendId = backendOptionById(preferences.getString("backend-id", null).orEmpty()).id,
+            narration = preferences.getBoolean("narration", false),
+            onnxAvailable = onnxFile.length() == Narration.decoder.sizeBytes,
             backgroundGenerationEnabled = preferences.getBoolean("background-generation", true),
             modelReady = isModelReady(savedVariant),
             downloadTotalBytes = savedVariant.totalBytes,
@@ -512,6 +517,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(playing = true) }
         }.onFailure { stopAudio(); _uiState.update { it.copy(transcriptionError = "No se pudo escuchar la referencia.") } }
+    }
+
+    fun updateNarration(enabled: Boolean) {
+        if (_uiState.value.busy) return
+        preferences.edit().putBoolean("narration", enabled).apply()
+        _uiState.update { it.copy(narration = enabled) }
+    }
+
+    fun importDecoder(uri: Uri) {
+        if (_uiState.value.busy) return
+        startBusy("Verificando decodificador ONNX")
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val temp = File.createTempFile("decoder-", ".tmp", onnxFile.parentFile)
+                    try {
+                        getApplication<Application>().contentResolver.openInputStream(uri)!!.use { input ->
+                            temp.outputStream().buffered().use { output ->
+                                val buffer = ByteArray(256 * 1024)
+                                var size = 0L
+                                while (true) {
+                                    val n = input.read(buffer)
+                                    if (n < 0) break
+                                    size += n
+                                    require(size <= Narration.decoder.sizeBytes && !cancelRequested.get())
+                                    output.write(buffer, 0, n)
+                                }
+                            }
+                        }
+                        check(modelVerifier.verifyFresh(temp, Narration.decoder))
+                        check(temp.renameTo(onnxFile))
+                    } finally { temp.delete() }
+                }
+            }
+            stopBusyTicker()
+            _uiState.update { it.copy(busy = false, canCancel = false, cancelling = false,
+                onnxAvailable = onnxFile.length() == Narration.decoder.sizeBytes,
+                status = if (result.isSuccess) "ONNX verificado" else "Importación interrumpida",
+                snackbarMessage = if (result.isSuccess) "Decodificador listo" else "No se pudo importar el archivo ONNX v1. Revisá el archivo y el espacio libre.") }
+        }
+    }
+
+    private fun waitForCooling(diagnostic: GenerationDiagnostics) {
+        val power = getApplication<Application>().getSystemService(android.os.PowerManager::class.java) ?: return
+        val start = SystemClock.elapsedRealtime()
+        var paused = false
+        while (power.currentThermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE) {
+            if (cancelRequested.get()) throw CancellationException("Generación cancelada")
+            if (!paused) {
+                diagnostic.event("thermal_pause")
+                _uiState.update { it.copy(generationPhase = "Pausa por temperatura · se reanuda al enfriarse",
+                    etaLowMillis = null, etaHighMillis = null) }
+                paused = true
+            }
+            check(SystemClock.elapsedRealtime() - start < 300_000L) { "El teléfono sigue caliente. Se detuvo la narración." }
+            Thread.sleep(500)
+        }
+        if (paused) diagnostic.event("thermal_resume")
     }
 
     fun updateBackgroundGeneration(enabled: Boolean) {
@@ -742,6 +805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stopAudio()
         backgroundFailure = null
         startBusy(status = "Preparando generación por fragmentos", resetSynthesis = true)
+        val narration = _uiState.value.narration && chunks.size > 1
         val background = _uiState.value.backgroundGenerationEnabled
         unsavedGeneration = null
         _uiState.update { it.copy(plannedChunks = chunks.size, currentChunk = 0, resultModelName = variant.displayName,
@@ -792,18 +856,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         backend = "CPU"
                         diagnostic.setBackend(backend)
                         _uiState.update { it.copy(resultBackend = backend, resultMode = mode) }
-                        for ((index, chunk) in chunks.withIndex()) {
-                            _uiState.update { it.copy(currentChunk = index + 1,
-                                generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
-                            val start = SystemClock.elapsedRealtime()
-                            val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy, language)
-                            val elapsed = SystemClock.elapsedRealtime() - start
-                            sink.append(audio, 24_000)
-                            completed++
-                            nativeMillis += elapsed
-                            diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
-                            diagnostic.nativeDetails(index + 1, sampling.seedForChunk(index).toLong(), null)
-                            diagnostic.checkpoint()
+                        VoicesCpu.withResidentModel(narration && variant.cosy) {
+                            for ((index, chunk) in chunks.withIndex()) {
+                                if (narration) waitForCooling(diagnostic)
+                                if (cancelRequested.get()) throw CancellationException("Generación cancelada")
+                                _uiState.update { it.copy(currentChunk = index + 1,
+                                    generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
+                                val start = SystemClock.elapsedRealtime()
+                                val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy, language)
+                                val elapsed = SystemClock.elapsedRealtime() - start
+                                sink.append(audio, 24_000)
+                                completed++
+                                nativeMillis += elapsed
+                                diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
+                                diagnostic.nativeDetails(index + 1, sampling.seedForChunk(index).toLong(), null)
+                                diagnostic.checkpoint()
+                            }
                         }
                     } else withSynthesisEngine { native ->
                         val speechVoice = prepareSynthesisVoice(native, variant, selectedVoice, transcript, diagnostic) {
@@ -815,11 +883,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             diagnostic.capture("model_ready", true)
                             _uiState.update { it.copy(resultBackend = backend, resultMode = mode) }
                         }
-                        val key = "eta-v3-segmented-${variant.id}-$backend-$threads-$mode-$language"
+                        val ort = if (narration && variant.id == "1_7b_q4_bf16_codec" &&
+                            modelVerifier.isVerified(onnxFile, Narration.decoder)) onnxFile.absolutePath else null
+                        val key = "eta-v3-segmented-${ort != null}-$narration-${variant.id}-$backend-$threads-$mode-$language"
                         var rates = preferences.getString("$key-rates", "").orEmpty().split(',').mapNotNull { it.toDoubleOrNull() }
                         var tails = preferences.getString("$key-tails", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
                         for ((index, chunk) in chunks.withIndex()) {
+                            if (narration) waitForCooling(diagnostic)
                             throwIfCancelRequested(native)
+                            Narration.configure(narration && mode == "icl", ort)
                             val chunkStart = SystemClock.elapsedRealtime()
                             var firstAt = 0L
                             var firstFrame = 0
@@ -851,6 +923,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val nativeCallStartedAt = SystemClock.elapsedRealtime()
                             val result = speechVoice.speak(native, chunkText, params)
                             val nativeCallReturnedAt = SystemClock.elapsedRealtime()
+                            if (narration && mode == "icl") diagnostic.event("prefill_reused_rows_${Narration.reusedRows()}")
+                            if (ort != null) diagnostic.event(if (Narration.usedOnnx()) "decode_onnx_cpu" else "decode_bf16_fallback")
                             throwIfCancelRequested(native)
                             val audio = result.audio
                             check(result.success && audio != null && audio.isNotEmpty()) { result.errorMsg ?: "El motor no produjo audio." }
@@ -1519,6 +1593,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             block(native)
         } finally {
+            Narration.configure(false, null)
             native.setProgressCallback(null)
             _uiState.update { it.copy(generationPhase = "Liberando memoria del modelo") }
             native.close()
@@ -2832,6 +2907,9 @@ private fun InstalledModelsPanel(state: QwenTtsUiState, onUninstall: (String) ->
 
 @Composable
 private fun SettingsScreen(viewModel: MainViewModel) {
+    val decoderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
+        it?.let(viewModel::importDecoder)
+    }
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     var notificationsAllowed by remember { mutableStateOf(Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) }
@@ -2852,6 +2930,20 @@ private fun SettingsScreen(viewModel: MainViewModel) {
     ) {
         Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Narración larga", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Switch(checked = state.narration, onCheckedChange = viewModel::updateNarration, enabled = !state.busy)
+                }
+                Text("En textos de varios fragmentos, pausa si el teléfono se calienta y reutiliza la parte común de la voz en Qwen con transcripción. CosyVoice mantiene el modelo cargado hasta terminar el trabajo.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (state.narration) {
+                    Text(if (state.onnxAvailable) "ONNX local disponible para Qwen 1.7B Q4 + BF16. Se verifica antes de usarlo."
+                        else "Sin ONNX local. Se usará el decodificador habitual.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = { decoderPicker.launch(arrayOf("*/*")) }, enabled = !state.busy) {
+                        Text("Importar ONNX v1 · 457 MB")
+                    }
+                }
+                HorizontalDivider()
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Generar en segundo plano", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     Switch(checked = state.backgroundGenerationEnabled, onCheckedChange = viewModel::updateBackgroundGeneration,

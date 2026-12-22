@@ -189,6 +189,11 @@ def main() -> None:
             assert not any("ggml" in lib for lib in elf_needed(llama)), "llama.cpp must isolate GGML"
             bridge = archive.read("lib/arm64-v8a/libvoices_cpu.so")
             assert "Java_com_qwen_tts_android_VoicesCpu_render" in elf_exports(bridge), "Missing alternative JNI bridge"
+            assert "Java_com_qwen_tts_android_VoicesCpu_setResident" in elf_exports(bridge), "Missing CosyVoice session control"
+            qwen = archive.read("lib/arm64-v8a/libqwen3_tts_jni.so")
+            assert "libonnxruntime.so" in elf_needed(qwen), "Missing Qwen ONNX Runtime dependency"
+            for method in ("configure", "usedOnnx", "reusedRows"):
+                assert "Java_com_qwen_tts_android_Narration_" + method in elf_exports(qwen), "Missing narration JNI method"
             assert "lib/arm64-v8a/libonnxruntime.so" in archive.namelist(), "Missing ONNX Runtime"
             assert not any(n.endswith((".gguf", ".onnx", ".onnx.data")) for n in archive.namelist())
         if args.expect_cpu_runtime:

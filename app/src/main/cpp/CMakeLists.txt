@@ -21,6 +21,8 @@ set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 
 set(QWEN3_TTS_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../external/qwen3-tts.cpp")
 set(GGML_DIR "${QWEN3_TTS_ROOT}/ggml")
+set(MV_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../..")
+set(QWEN3_TTS_ROOT "${MV_ROOT}/build/narration")
 
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -181,3 +183,10 @@ target_compile_definitions(qwen3_tts_jni PRIVATE QWEN3_TTS_STATIC)
 target_link_libraries(qwen3_tts_jni PRIVATE qwen3_tts log)
 
 include("${CMAKE_CURRENT_LIST_DIR}/asr.cmake")
+
+target_sources(qwen3_tts_jni PRIVATE narration_config.cpp)
+target_include_directories(tts_transformer PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+target_include_directories(audio_tokenizer_decoder PRIVATE "${CMAKE_CURRENT_LIST_DIR}"
+    "${MV_ROOT}/patches" "${MV_ROOT}/build/ort/headers")
+target_link_libraries(qwen3_tts_jni PRIVATE "${MV_ROOT}/build/ort/jni/arm64-v8a/libonnxruntime.so")
+target_include_directories(qwen3_tts PRIVATE "${CMAKE_CURRENT_LIST_DIR}")

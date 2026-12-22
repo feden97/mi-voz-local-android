@@ -49,8 +49,8 @@ android {
         applicationId = "ar.com.mivozlocal.android"
         minSdk = 31
         targetSdk = 36
-        versionCode = 25
-        versionName = "0.3.22"
+        versionCode = 26
+        versionName = "0.3.23"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

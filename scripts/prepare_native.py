@@ -66,6 +66,8 @@ def main() -> None:
             fetch(repository, revision, destination)
     if not args.dry_run:
         apply_native_patches()
+        from prepare_narration import prepare
+        prepare(ROOT)
 
 
 if __name__ == "__main__":

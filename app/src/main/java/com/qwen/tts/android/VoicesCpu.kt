@@ -14,6 +14,15 @@ internal object VoicesCpu {
         System.loadLibrary("voices_cpu")
     }
 
+    private external fun setResident(enabled: Boolean)
+
+    fun <T> withResidentModel(enabled: Boolean, block: () -> T): T {
+        if (!enabled) return block()
+        native
+        setResident(true)
+        return try { block() } finally { setResident(false) }
+    }
+
     private external fun render(
         directory: String, samples: FloatArray?, transcript: String,
         line: String, threads: Int, seed: Int, cancelled: AtomicBoolean,

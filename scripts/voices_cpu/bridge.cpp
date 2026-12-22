@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <random>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,26 @@ struct Call {
 
     void check() const {
         ensure(!env->CallBooleanMethod(flag, get), "Generación cancelada");
+    }
+};
+
+using Model = unique_ptr<cosyvoice_context, decltype(&cosyvoice_free)>;
+// One synchronous narration on a single IO worker. Never store a JNI local reference here.
+thread_local Model resident{nullptr, cosyvoice_free};
+thread_local bool keep_model = false;
+
+struct SegmentNoise {
+    mt19937 rng;
+    vector<float> samples;
+
+    static float* get(cosyvoice_noise_callback_stage_t stage, uint32_t length, float*, void* context) {
+        if (stage != COSYVOICE_NOISE_CALLBACK_STAGE_BEFORE_FLOW &&
+            stage != COSYVOICE_NOISE_CALLBACK_STAGE_BEFORE_HIFT) return nullptr;
+        auto &noise = *static_cast<SegmentNoise*>(context);
+        normal_distribution<float> normal(0.f, 1.f);
+        noise.samples.reserve(length);
+        while (noise.samples.size() < length) noise.samples.push_back(normal(noise.rng));
+        return noise.samples.data();
     }
 };
 
@@ -74,7 +95,18 @@ vector<float> cosy(const Call& call, const string& dir, vector<float>& ref,
     params.sched_reserve_frames=0;
     params.n_workers=1;
     params.diffusion_steps=steps;
-    auto model = own(cosyvoice_load_model_ext((dir+"CosyVoice3-2512_Q4_K_M.gguf").c_str(),&params,
+    SegmentNoise noise{mt19937(call.seed), {}};
+    Model model = std::move(resident);
+    if (model) {
+        // Recreate the fresh model's sampler and HiFT initialization for this seed.
+        mt19937 worker(call.seed);
+        ensure(cosyvoice_set_sampler_seed(model.get(), worker()), "Error al reiniciar CosyVoice");
+        vector<float> init(cosyvoice_get_hift_rand_ini_len(model.get()), 0.f);
+        uniform_real_distribution<float> dist(0.f, 1.f);
+        for (size_t j = 1; j < init.size(); ++j) init[j] = dist(noise.rng);
+        cosyvoice_set_hift_rand_ini(model.get(), init.data());
+        cosyvoice_set_noise_callback(model.get(), SegmentNoise::get, &noise);
+    } else model = own(cosyvoice_load_model_ext((dir+"CosyVoice3-2512_Q4_K_M.gguf").c_str(),&params,
         sizeof params,nullptr,call.threads),cosyvoice_free,"No se pudo cargar CosyVoice");
     auto prompt = own(cosyvoice_prompt_init_from_prompt_speech(model.get(),speech.get()),
         cosyvoice_prompt_free,"CosyVoice no pudo preparar la voz");
@@ -93,7 +125,15 @@ vector<float> cosy(const Call& call, const string& dir, vector<float>& ref,
         : cosyvoice_tts_instruct(tts.get(),line.c_str(),instruction.c_str(),speed,&output);
     ensure(ok && output.data && output.length,
            "CosyVoice no pudo generar esta frase");
-    return vector<float>(output.data,output.data+output.length);
+    vector<float> result(output.data, output.data + output.length);
+    tts.reset();
+    prompt.reset();
+    if (keep_model) {
+        cosyvoice_set_stage_callback(model.get(), nullptr, nullptr);
+        cosyvoice_set_noise_callback(model.get(), nullptr, nullptr);
+        resident = std::move(model);
+    }
+    return result;
 }
 
 string utf(JNIEnv *env, jstring value) {
@@ -135,4 +175,10 @@ Java_com_qwen_tts_android_VoicesCpu_render(JNIEnv* env, jobject, jstring directo
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"Error del motor de voz");
     }
     return nullptr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_qwen_tts_android_VoicesCpu_setResident(JNIEnv*, jobject, jboolean enabled) {
+    resident.reset();
+    keep_model = enabled;
 }
