@@ -59,7 +59,9 @@ def prepare(root: Path):
     int32_t reuse = 0;
     if (narration_cache && n_reference_frames && impl_->state.cache.n_used > 0) {
         // Keep the final input row so the logits are always recomputed.
-        const int32_t limit = std::min<int32_t>({prefill_len - 1,
+        // A longer identical sentence may change floating-point results on replay.
+        constexpr int32_t validated_prefix = 75;
+        const int32_t limit = std::min<int32_t>({validated_prefix, prefill_len - 1,
             impl_->state.cache.n_used, int32_t(previous.size() / width)});
         while (reuse < limit && std::memcmp(previous.data() + width * reuse,
                 prefill_embd.data() + width * reuse, width * sizeof(float)) == 0) ++reuse;

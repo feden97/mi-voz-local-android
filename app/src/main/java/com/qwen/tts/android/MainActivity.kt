@@ -152,6 +152,10 @@ import com.qwen.tts.android.data.ModelStorage
 import com.qwen.tts.android.data.PrivateFiles
 import com.qwen.tts.android.data.ReadingText
 import com.qwen.tts.android.data.ReferenceTranscriber
+import com.qwen.tts.android.data.NarrationJob
+import com.qwen.tts.android.data.ReviewMode
+import com.qwen.tts.android.data.SpeechReview
+import java.util.Properties
 import com.qwen.tts.android.data.db.GenerationEntity
 import com.qwen.tts.android.data.db.QwenDatabase
 import com.qwen.tts.android.data.db.VoiceProfileEntity
@@ -283,6 +287,10 @@ internal data class QwenTtsUiState(
     val resultChunks: Int = 0,
     val plannedChunks: Int = 0,
     val currentChunk: Int = 0,
+    val pendingJobs: List<NarrationJob> = emptyList(),
+    val reviewMode: ReviewMode = ReviewMode.OFF,
+    val reviewTurbo: Boolean = false,
+    val reviewSummary: String = "",
     val narration: Boolean = false,
     val onnxAvailable: Boolean = false,
     val backgroundGenerationEnabled: Boolean = true,
@@ -320,6 +328,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val modelVerifier = ModelFileVerifier(File(application.filesDir, "model-integrity"))
     private val modelStorage = ModelStorage(modelDir, QwenModel.variants)
     private val transcriber = ReferenceTranscriber(application)
+    private val turboReviewer = ReferenceTranscriber(application, true)
+    private val jobRoot = File(application.noBackupFilesDir, "narration-jobs")
     private val savedVariant = QwenModel.variantById(preferences.getString("model-id", null).orEmpty())
 
     val voices = dao.observeVoices().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -334,6 +344,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         QwenTtsUiState(
             selectedModelId = savedVariant.id,
             selectedBackendId = backendOptionById(preferences.getString("backend-id", null).orEmpty()).id,
+            reviewMode = ReviewMode.entries.firstOrNull { it.name == preferences.getString("review-mode", "") } ?: ReviewMode.OFF,
+            reviewTurbo = preferences.getBoolean("review-turbo", false),
             narration = preferences.getBoolean("narration", false),
             onnxAvailable = onnxFile.length() == Narration.decoder.sizeBytes,
             backgroundGenerationEnabled = preferences.getBoolean("background-generation", true),
@@ -364,6 +376,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activePlayerIsPreview = false
 
     init {
+        refreshJobs()
         previewFile.delete()
         // Discard the experimental GPU selection saved by 0.3.2 on upgrade.
         preferences.edit().putString("backend-id", "cpu").apply()
@@ -778,39 +791,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun synthesize() {
-        val text = _uiState.value.text.trim()
+    private fun refreshJobs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pending = NarrationJob.pending(jobRoot)
+            _uiState.update { it.copy(pendingJobs = pending) }
+        }
+    }
+
+    internal fun updateReview(mode: ReviewMode, turbo: Boolean) {
+        if (_uiState.value.busy) return
+        preferences.edit().putString("review-mode", mode.name).putBoolean("review-turbo", turbo).apply()
+        _uiState.update { it.copy(reviewMode = mode, reviewTurbo = turbo) }
+    }
+
+    internal fun discardJob(job: NarrationJob) {
+        if (_uiState.value.busy) return
+        _uiState.update { it.copy(pendingJobs = it.pendingJobs - job) }
+        viewModelScope.launch(Dispatchers.IO) { job.discard() }
+    }
+
+    fun reviewNote(id: Long) = preferences.getString("review-$id", "").orEmpty()
+
+    internal fun resumeJob(job: NarrationJob) {
+        if (_uiState.value.busy || recorderState.value.isRecording) return
+        val props = job.settings
+        val model = props.getProperty("model")
+        val variant = QwenModel.variantById(model)
+        if (variant.id != model || !isModelReady(variant)) {
+            _uiState.update { it.copy(error = "Descargá el modelo de esta narración antes de continuar.") }
+            return
+        }
+        selectModel(model)
+        updateCpuThreads(props.getProperty("threads").toInt())
+        synthesize(job)
+    }
+
+    internal fun synthesize(resume: NarrationJob? = null) {
+        val props = resume?.settings
+        val text = props?.getProperty("text") ?: _uiState.value.text.trim()
         if (text.isEmpty() || _uiState.value.busy || recorderState.value.isRecording) return
-        val originalText = _uiState.value.originalText ?: text
+        val originalText = props?.getProperty("original") ?: _uiState.value.originalText ?: text
         val readingText = text.takeIf { it != originalText }
         val variant = selectedVariant()
-        val chunks = runCatching { TextChunks.split(text, variant.chunkLimit).filter { it.isNotBlank() } }.getOrElse { error ->
+        val chunks = runCatching {
+            if (resume != null) List(resume.count) { resume.chunk(it) }
+            else TextChunks.split(text, variant.chunkLimit).filter { it.isNotBlank() }
+        }.getOrElse { error ->
             _uiState.update { it.copy(error = error.message) }; return
         }
-        val selectedVoice = _uiState.value.selectedVoiceId?.let { id -> voices.value.firstOrNull { it.voiceId == id } }
-        if (_uiState.value.selectedVoiceId != null && selectedVoice == null) {
+        val voiceId = if (props != null) props.getProperty("voice").ifEmpty { null } else _uiState.value.selectedVoiceId
+        val selectedVoice = voiceId?.let { id -> voices.value.firstOrNull { it.voiceId == id } }
+        if (voiceId != null && selectedVoice == null) {
             _uiState.update { it.copy(error = "Seleccioná una voz disponible antes de generar.") }; return
         }
-        val language = _uiState.value.selectedLanguageId
+        val language = props?.getProperty("language")?.toInt() ?: _uiState.value.selectedLanguageId
         val threads = selectedCpuThreadCount()
         val requestedBackend = selectedBackendOption()
-        val cosy = _uiState.value.cosy
+        val cosy = if (props == null) _uiState.value.cosy else CosySettings.restore(
+            props.getProperty("steps").toInt(), props.getProperty("speed").toInt(), props.getProperty("style"), props.getProperty("custom"))
         val sampling = runCatching {
             if (variant.cosy) cosy.instruction()
-            resolveSampling()
+            if (props == null) resolveSampling() else ResolvedGenerationSampling(
+                props.getProperty("temperature").toFloat(), props.getProperty("seed").toInt(), "resumed")
         }
             .getOrElse { error -> _uiState.update { it.copy(error = error.message) }; return }
-        val useIcl = variant.alternative || _uiState.value.useIcl
+        val useIcl = props?.getProperty("icl")?.toBoolean() ?: (variant.alternative || _uiState.value.useIcl)
         _uiState.update { it.copy(lastResolvedSeed = sampling.seed) }
         stopAudio()
         backgroundFailure = null
         startBusy(status = "Preparando generación por fragmentos", resetSynthesis = true)
-        val narration = _uiState.value.narration && chunks.size > 1
+        val narration = resume != null || (_uiState.value.narration && chunks.size > 1)
+        val reviewMode = if (language == SPANISH_LANGUAGE_ID && narration)
+            props?.getProperty("review")?.let { ReviewMode.valueOf(it) } ?: _uiState.value.reviewMode else ReviewMode.OFF
+        val turbo = props?.getProperty("turbo")?.toBoolean() ?: _uiState.value.reviewTurbo
+        val reviewer = if (turbo) turboReviewer else transcriber
+        reviewer.resetCancellation()
         val background = _uiState.value.backgroundGenerationEnabled
         unsavedGeneration = null
         _uiState.update { it.copy(plannedChunks = chunks.size, currentChunk = 0, resultModelName = variant.displayName,
             resultBackend = null, resultThreads = threads, resultMode = null, resultReportPath = null, resultStatus = null,
-            resultText = originalText, resultReadingText = readingText, resultGenerationId = null) }
+            reviewSummary = "", resultText = originalText, resultReadingText = readingText, resultGenerationId = null) }
         if (background && !GenerationForegroundService.begin(getApplication())) {
             stopBusyTicker()
             _uiState.update { it.copy(busy = false, canCancel = false, status = "No se pudo iniciar el servicio; desactivá segundo plano para generar en pantalla.") }
@@ -818,6 +878,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val started = SystemClock.elapsedRealtime()
+            var job = resume
+            val issues = mutableListOf<String>()
             var completed = 0
             var nativeMillis = 0L
             var sampleCount = 0L
@@ -852,24 +914,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     diagnostic.startSampling()
                     val sink = StreamingWavWriter(outputFile)
                     writer = sink
-                    if (variant.alternative) {
+                    if (narration) {
+                        val identity = selectedVoice?.let { NarrationJob.digest(File(it.referenceWavPath)) }.orEmpty() +
+                            NarrationJob.hash(transcript.toByteArray())
+                        if (resume != null) {
+                            check(resume.settings.getProperty("identity") == identity) {
+                                "Cambió la voz o su transcripción. Restaurala para reanudar esta narración."
+                            }
+                            val ready = resume.completed
+                            repeat(ready) { index ->
+                                if (cancelRequested.get()) throw CancellationException()
+                                val part = resume.restore(index, sink)
+                                nativeMillis += part.millis
+                                if (part.review.isNotBlank()) issues.add(part.review)
+                                diagnostic.event("restored_part_${index + 1}")
+                                completed++
+                            }
+                        } else {
+                            job = NarrationJob.create(jobRoot, chunks, Properties().apply {
+                                setProperty("original", originalText)
+                                setProperty("text", text)
+                                setProperty("voice", voiceId.orEmpty())
+                                setProperty("identity", identity)
+                                setProperty("model", variant.id)
+                                setProperty("threads", threads.toString())
+                                setProperty("language", language.toString())
+                                setProperty("seed", sampling.seed.toString())
+                                setProperty("temperature", sampling.temperature.toString())
+                                setProperty("icl", useIcl.toString())
+                                setProperty("steps", cosy.steps.toString())
+                                setProperty("speed", cosy.speedPercent.toString())
+                                setProperty("style", cosy.style.name)
+                                setProperty("custom", cosy.custom)
+                                setProperty("review", reviewMode.name)
+                                setProperty("turbo", turbo.toString())
+                            })
+                        }
+                    }
+                    if (reviewMode != ReviewMode.OFF && completed < chunks.size) {
+                        if (cancelRequested.get()) throw CancellationException()
+                        reviewer.prepareReview { phase -> _uiState.update { it.copy(generationPhase = phase) } }
+                    }
+                    fun <T> assess(index: Int, value: T, audio: FloatArray): SpeechReview.Take<T> {
+                        if (reviewMode == ReviewMode.OFF) return SpeechReview.Take(value, null)
+                        if (audio.size > 720_000) return SpeechReview.Take(value, null, "supera 30 s, revisar a mano")
+                        if (cancelRequested.get()) throw CancellationException()
+                        waitForCooling(diagnostic)
+                        _uiState.update { it.copy(generationPhase = "Revisando fragmento ${index + 1} con Whisper",
+                            etaLowMillis = null, etaHighMillis = null) }
+                        return try {
+                            val heard = reviewer.review(audio, cancelRequested)
+                            SpeechReview.Take(value, SpeechReview.compare(chunks[index], heard))
+                        } catch (e: Exception) {
+                            if (cancelRequested.get() || e is CancellationException) throw CancellationException()
+                            SpeechReview.Take(value, null, "no se pudo verificar")
+                        }
+                    }
+                    fun savePart(index: Int, audio: FloatArray, millis: Long, seed: Long, note: String) {
+                        val at = sink.sampleCount / 24_000
+                        val mark = if (note.isBlank()) "" else "Fragmento ${index + 1} · %d:%02d · %s".format(at / 60, at % 60, note)
+                        if (mark.isNotBlank()) {
+                            issues.add(mark)
+                            diagnostic.warning(mark)
+                        }
+                        if (!truncated) job?.commit(index, audio, millis, seed, mark)
+                        sink.append(audio, 24_000)
+                        completed++
+                        nativeMillis += millis
+                    }
+                    if (completed == chunks.size) {
+                        backend = "CPU"
+                        diagnostic.setBackend(backend)
+                    } else if (variant.alternative) {
                         backend = "CPU"
                         diagnostic.setBackend(backend)
                         _uiState.update { it.copy(resultBackend = backend, resultMode = mode) }
                         VoicesCpu.withResidentModel(narration && variant.cosy) {
                             for ((index, chunk) in chunks.withIndex()) {
+                                if (index < completed) continue
                                 if (narration) waitForCooling(diagnostic)
                                 if (cancelRequested.get()) throw CancellationException("Generación cancelada")
                                 _uiState.update { it.copy(currentChunk = index + 1,
                                     generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
-                                val start = SystemClock.elapsedRealtime()
-                                val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, sampling, index, cosy, language)
-                                val elapsed = SystemClock.elapsedRealtime() - start
-                                sink.append(audio, 24_000)
-                                completed++
-                                nativeMillis += elapsed
+                                var elapsed = 0L
+                                val selected = SpeechReview.best(reviewMode) { attempt ->
+                                    if (attempt > 0) waitForCooling(diagnostic)
+                                    val params = sampling.forAttempt(index, attempt)
+                                    val start = SystemClock.elapsedRealtime()
+                                    val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, params, index, cosy, language)
+                                    elapsed += SystemClock.elapsedRealtime() - start
+                                    assess(index, audio to params.seedForChunk(index).toLong(), audio)
+                                }
+                                val (audio, seed) = selected.value
+                                savePart(index, audio, elapsed, seed, selected.message)
                                 diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
-                                diagnostic.nativeDetails(index + 1, sampling.seedForChunk(index).toLong(), null)
+                                diagnostic.nativeDetails(index + 1, seed, null)
                                 diagnostic.checkpoint()
                             }
                         }
@@ -889,6 +1028,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         var rates = preferences.getString("$key-rates", "").orEmpty().split(',').mapNotNull { it.toDoubleOrNull() }
                         var tails = preferences.getString("$key-tails", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
                         for ((index, chunk) in chunks.withIndex()) {
+                            if (index < completed) continue
                             if (narration) waitForCooling(diagnostic)
                             throwIfCancelRequested(native)
                             Narration.configure(narration && mode == "icl", ort)
@@ -917,28 +1057,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     etaIncludesDecode = tails.isNotEmpty(), etaObservedAtMillis = current.operationElapsedMillis,
                                     synthesisFrames = frames, maxAudioTokens = if (maxTokens >= 0) maxTokens else current.maxAudioTokens) }
                             }
-                            val params = QwenEngine.NativeParams(languageId = language,
-                                temperature = sampling.temperature, seed = sampling.seedForChunk(index).toLong())
-                            val chunkText = chunk.trim()
-                            val nativeCallStartedAt = SystemClock.elapsedRealtime()
-                            val result = speechVoice.speak(native, chunkText, params)
-                            val nativeCallReturnedAt = SystemClock.elapsedRealtime()
-                            if (narration && mode == "icl") diagnostic.event("prefill_reused_rows_${Narration.reusedRows()}")
-                            if (ort != null) diagnostic.event(if (Narration.usedOnnx()) "decode_onnx_cpu" else "decode_bf16_fallback")
-                            throwIfCancelRequested(native)
-                            val audio = result.audio
-                            check(result.success && audio != null && audio.isNotEmpty()) { result.errorMsg ?: "El motor no produjo audio." }
-                            check(result.sampleRate == 24_000) { "Frecuencia de audio inesperada." }
-                            truncated = framesSeen >= params.maxAudioTokens || audio.size >= params.maxAudioTokens * 1920
-                            sink.append(audio, result.sampleRate)
-                            completed += 1
-                            nativeMillis += result.timeMs
-                            diagnostic.chunk(index + 1, TextChunks.count(chunk), result.timeMs, audio.size, result.sampleRate,
+                            var callMillis = 0L
+                            var spent = 0L
+                            var nativeCallStartedAt = 0L
+                            var nativeCallReturnedAt = 0L
+                            val selected = SpeechReview.best(reviewMode) { attempt ->
+                                if (attempt > 0) {
+                                    waitForCooling(diagnostic)
+                                    diagnostic.event("review_retry_${index + 1}_$attempt")
+                                    framesSeen = 0
+                                    firstAt = 0L
+                                    decodeStartedAt = null
+                                    Narration.configure(narration && mode == "icl", ort)
+                                }
+                                throwIfCancelRequested(native)
+                                val params = QwenEngine.NativeParams(languageId = language, temperature = sampling.temperature,
+                                    seed = sampling.forAttempt(index, attempt).seedForChunk(index).toLong())
+                                nativeCallStartedAt = SystemClock.elapsedRealtime()
+                                val take = speechVoice.speak(native, chunk.trim(), params)
+                                nativeCallReturnedAt = SystemClock.elapsedRealtime()
+                                callMillis += nativeCallReturnedAt - nativeCallStartedAt
+                                spent += take.timeMs
+                                if (narration && mode == "icl") diagnostic.event("prefill_reused_rows_${Narration.reusedRows()}")
+                                if (ort != null) diagnostic.event(if (Narration.usedOnnx()) "decode_onnx_cpu" else "decode_bf16_fallback")
+                                throwIfCancelRequested(native)
+                                val pcm = take.audio
+                                check(take.success && pcm != null && pcm.isNotEmpty()) { take.errorMsg ?: "El motor no produjo audio." }
+                                check(take.sampleRate == 24_000) { "Frecuencia de audio inesperada." }
+                                val cut = framesSeen >= params.maxAudioTokens || pcm.size >= params.maxAudioTokens * 1920
+                                val candidate = Triple(take, framesSeen, cut)
+                                if (cut) SpeechReview.Take(candidate, null, "límite acústico")
+                                else assess(index, candidate, pcm)
+                            }
+                            val (result, chosenFrames, cut) = selected.value
+                            truncated = cut
+                            framesSeen = chosenFrames
+                            val audio = requireNotNull(result.audio)
+                            savePart(index, audio, spent, result.resolvedSeed, selected.message)
+                            diagnostic.chunk(index + 1, TextChunks.count(chunk), spent, audio.size, result.sampleRate,
                                 framesSeen, if (truncated) "acoustic_token_limit_reached" else null,
                                 timings = mapOf("tokenize" to result.tokenizeMs, "encode" to result.encodeMs,
                                     "generate" to result.generateMs, "decode" to result.decodeMs,
                                     "decodeGraphCompute" to result.decodeGraphComputeMs),
-                                observedTimings = mapOf("nativeCall" to (nativeCallReturnedAt - nativeCallStartedAt),
+                                observedTimings = mapOf("nativeCall" to callMillis,
                                     "beforeDecodeEvent" to decodeStartedAt?.let { it - nativeCallStartedAt },
                                     "afterDecodeEvent" to decodeStartedAt?.let { nativeCallReturnedAt - it }))
                             diagnostic.nativeDetails(index + 1, result.resolvedSeed, result.nativeTimingsJson)
@@ -946,7 +1107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (truncated) { diagnostic.warning("Se alcanzó el límite acústico; se detuvo el trabajo para evitar omisiones silenciosas."); break }
                             val duration = audio.size.toDouble() / result.sampleRate
                             rates = (rates + TextChunks.count(chunk) / duration).takeLast(5)
-                            if (lastAt > chunkStart) tails = (tails + (SystemClock.elapsedRealtime() - lastAt).coerceAtLeast(0)).takeLast(5)
+                            if (lastAt > chunkStart) tails = (tails + (nativeCallReturnedAt - lastAt).coerceAtLeast(0)).takeLast(5)
                             preferences.edit().putString("$key-rates", rates.joinToString(",")).putString("$key-tails", tails.joinToString(",")).apply()
                             diagnostic.capture("chunk_saved", true)
                         }
@@ -978,7 +1139,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             modelId = variant.id, modelName = variant.displayName, backend = backend, cpuThreads = threads,
                             cloningMode = mode, reportPath = reportFile?.absolutePath, totalMillis = SystemClock.elapsedRealtime() - started,
                             chunkCount = chunks.size, completedChunks = completed, status = status, languageId = language)
-                        runCatching { dao.insertGeneration(entity) }.onSuccess { id -> saved = entity.copy(generationId = id) }
+                        runCatching { dao.insertGeneration(entity) }.onSuccess { id ->
+                            saved = entity.copy(generationId = id)
+                            if (issues.isNotEmpty()) preferences.edit().putString("review-$id", issues.joinToString("\n")).apply()
+                            if (status == "completed") job?.discard()
+                        }
                             .onFailure { problem = it; unsaved = entity }
                     } else outputFile.delete()
                 }
@@ -986,6 +1151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stopBusyTicker()
             reportFile?.let { preferences.edit().putString("last-report", it.absolutePath).apply() }
             unsavedGeneration = unsaved
+            refreshJobs()
             val audio = (saved ?: unsaved)?.takeIf { outputFile.isFile }
             val complete = status == "completed"
             _uiState.update { it.copy(busy = false, loaded = false, canCancel = false, cancelling = false,
@@ -996,6 +1162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> "Falló la generación; registro disponible si pudo guardarse" },
                 error = backgroundFailure ?: if (problem != null && problem !is CancellationException && !cancelRequested.get()) problem?.message else null,
                 sampleCount = audio?.sampleCount ?: 0, sampleRate = 24_000,
+                reviewSummary = issues.joinToString("\n"),
                 synthesisMillis = nativeMillis, generationPhase = "", etaLowMillis = null, etaHighMillis = null,
                 resultModelName = variant.displayName, resultBackend = backend, resultThreads = threads, resultMode = mode,
                 resultStatus = status, resultReportPath = reportFile?.absolutePath, resultTotalMillis = SystemClock.elapsedRealtime() - started,
@@ -1169,6 +1336,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelSynthesis() {
         if (!_uiState.value.canCancel || !_uiState.value.busy || !cancelRequested.compareAndSet(false, true)) return
         _uiState.update { it.copy(cancelling = true, status = "Cancelación solicitada; esperando al motor") }
+        transcriber.cancel()
+        turboReviewer.cancel()
         // Global atomic signal: never wait for the monitor held by synchronous inference.
         engine?.requestCancel()
     }
@@ -1358,6 +1527,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             files.forEach { PrivateFiles.child(generationDir, it) }
                             files.forEach { PrivateFiles.deleteFile(generationDir, it) }
                             dao.deleteGeneration(generation)
+                            preferences.edit().remove("review-${generation.generationId}").apply()
                             if (_uiState.value.resultGenerationId == generation.generationId) {
                                 _uiState.update { it.copy(sampleCount = 0, sampleRate = 0, resultReportPath = null,
                                     savedFileName = null, resultStatus = null, resultText = "", resultReadingText = null,
@@ -1936,6 +2106,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelRequested.set(true)
         engine?.requestCancel()
         transcriber.cancel()
+        turboReviewer.cancel()
         recorder.cancel()
         stopAudio()
         stopBusyTicker()
@@ -2216,6 +2387,31 @@ private fun VoiceTranscriptEditor(viewModel: MainViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun PendingNarration(job: NarrationJob, voices: List<VoiceProfileEntity>, viewModel: MainViewModel) {
+    var confirm by remember(job.id) { mutableStateOf(false) }
+    val done = remember(job) { job.completed }
+    val name = voices.firstOrNull { it.voiceId == job.settings.getProperty("voice") }?.name
+        ?: if (job.settings.getProperty("voice").isEmpty()) "Voz del modelo" else "Voz no disponible"
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Narración pendiente · $done/${job.count}", style = MaterialTheme.typography.titleMedium)
+            Text(job.settings.getProperty("original"), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text("$name · ${QwenModel.variantById(job.settings.getProperty("model")).displayName}",
+                style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { viewModel.resumeJob(job) }) { Text(if (done == job.count) "Finalizar" else "Reanudar") }
+                TextButton(onClick = { confirm = true }) { Text("Descartar") }
+            }
+        }
+    }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+        title = { Text("¿Descartar el progreso?") },
+        text = { Text("Se borrarán los fragmentos temporales de esta narración. Los audios del historial se conservarán.") },
+        confirmButton = { TextButton(onClick = { confirm = false; viewModel.discardJob(job) }) { Text("Descartar") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancelar") } })
+}
+
+@Composable
 private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) {
     val state by viewModel.uiState.collectAsState()
     val studioContext = LocalContext.current
@@ -2310,6 +2506,9 @@ private fun StudioScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit) 
         ) {
             state.error?.let { error ->
                 Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (!state.busy) state.pendingJobs.forEach { job ->
+                PendingNarration(job, voices, viewModel)
             }
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
                 Column {
@@ -2770,6 +2969,8 @@ private fun HistoryScreen(viewModel: MainViewModel, onEditAudio: (Long) -> Unit,
                         Text(generation.editLabel ?: generation.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(generation.modelName ?: "Modelo no registrado (audio anterior)", style = MaterialTheme.typography.labelMedium)
                         Text("${generation.backend ?: "Motor no registrado"} · ${generation.cpuThreads?.let { "$it hilos" } ?: "Hilos no registrados"} · ${modeLabel(generation.cloningMode)}", style = MaterialTheme.typography.bodySmall)
+                        val note = viewModel.reviewNote(generation.generationId)
+                        if (note.isNotBlank()) Text("Revisar · $note", style = MaterialTheme.typography.bodySmall)
                         if (generation.status in listOf("partial", "truncated")) Text("Audio parcial · ${generation.completedChunks}/${generation.chunkCount} fragmentos", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
 
                         Text(
@@ -2937,6 +3138,26 @@ private fun SettingsScreen(viewModel: MainViewModel) {
                 Text("En textos de varios fragmentos, pausa si el teléfono se calienta y reutiliza la parte común de la voz en Qwen con transcripción. CosyVoice mantiene el modelo cargado hasta terminar el trabajo.",
                     style = MaterialTheme.typography.bodySmall)
                 if (state.narration) {
+                    Text("Cada fragmento terminado se guarda en el teléfono. Si se interrumpe el trabajo, podés reanudarlo en Estudio.", style = MaterialTheme.typography.bodySmall)
+                    HorizontalDivider()
+                    Text("Revisión de lectura · Español", style = MaterialTheme.typography.titleMedium)
+                    Text("Solo en narraciones de varios fragmentos con español seleccionado. La revisión puede confundir pronunciaciones y nombres.", style = MaterialTheme.typography.bodySmall)
+                    ReviewMode.entries.forEach { mode ->
+                        FilterChip(selected = state.reviewMode == mode, enabled = !state.busy,
+                            onClick = { viewModel.updateReview(mode, state.reviewTurbo) }, label = { Text(mode.label) })
+                    }
+                    if (state.reviewMode != ReviewMode.OFF) {
+                        if (state.reviewMode == ReviewMode.RETRY) Text("Ante dos o más omisiones, palabras extra o repeticiones, realiza hasta dos reintentos con semillas distintas. Conserva la toma más cercana al texto. Las dudas quedan marcadas.", style = MaterialTheme.typography.bodySmall)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Usar Whisper Large v3 Turbo", Modifier.weight(1f))
+                            Switch(checked = state.reviewTurbo, enabled = !state.busy,
+                                onCheckedChange = { viewModel.updateReview(state.reviewMode, it) })
+                        }
+                        Text(if (state.reviewTurbo) "Turbo · 574 MB. Revisión más lenta. Se descarga una vez."
+                            else "Base · 60 MB. Revisión rápida. Se descarga una vez.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    HorizontalDivider()
                     Text(if (state.onnxAvailable) "ONNX local disponible para Qwen 1.7B Q4 + BF16. Se verifica antes de usarlo."
                         else "Sin ONNX local. Se usará el decodificador habitual.", style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick = { decoderPicker.launch(arrayOf("*/*")) }, enabled = !state.busy) {
@@ -3202,6 +3423,10 @@ private fun ResultPanel(state: QwenTtsUiState, onEditAudio: () -> Unit, onJson: 
                 style = MaterialTheme.typography.titleLarge,
                 color = if (partial) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
+            if (state.reviewSummary.isNotBlank()) {
+                Text("Para revisar de oído", style = MaterialTheme.typography.titleMedium)
+                Text(state.reviewSummary, style = MaterialTheme.typography.bodySmall)
+            }
             if (partial) Text("${state.resultChunks} de ${state.plannedChunks} fragmentos completos", style = MaterialTheme.typography.bodySmall)
             duration?.let { seconds ->
                 Text("${formatSeconds(seconds)} de audio · ${formatDuration(state.resultTotalMillis)} de generación",

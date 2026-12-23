@@ -17,7 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Local reference ASR. Only a public model is downloaded; audio and text never leave the device. */
-internal class ReferenceTranscriber(context: Context) {
+internal class ReferenceTranscriber(context: Context, turbo: Boolean = false) {
     companion object {
         const val MODEL_LABEL = "Whisper Base multilingüe Q5 · 60 MB"
         const val MODEL_BYTES = 59_707_625L
@@ -31,10 +31,14 @@ internal class ReferenceTranscriber(context: Context) {
     }
 
     private val directory = File(context.noBackupFilesDir, "reference-asr")
-    private val model = File(directory, MODEL_FILE)
+    private val filename = if (turbo) "ggml-large-v3-turbo-q5_0.bin" else MODEL_FILE
+    private val bytesExpected = if (turbo) 574041195L else MODEL_BYTES
+    private val expectedHash = if (turbo) "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" else MODEL_SHA256
+    private val modelUrl = MODEL_URL.replace(MODEL_FILE, filename)
+    private val model = File(directory, filename)
     private val cancelled = AtomicBoolean(false)
     private val operationMutex = Mutex()
-    val modelAvailable: Boolean get() = model.isFile && model.length() == MODEL_BYTES
+    val modelAvailable: Boolean get() = model.isFile && model.length() == bytesExpected
 
     /** Cancels downloading or computation cooperatively. Never frees a running native context. */
     fun cancel() { cancelled.set(true) }
@@ -79,19 +83,35 @@ internal class ReferenceTranscriber(context: Context) {
         }
     }
 
+    // Called on the serialized generation worker, between native synthesis calls.
+    // Keep this synchronous so the CPU engine's thread-local session cannot migrate.
+    suspend fun prepareReview(progress: (String) -> Unit) = operationMutex.withLock {
+        ensureModel(progress)
+        nativeLibrary
+    }
+
+    fun review(audio: FloatArray, stop: AtomicBoolean): String {
+        require(audio.size in 1..(24_000 * 30))
+        if (stop.get()) throw CancellationException()
+        val samples = ReferenceWave.resample(audio, 24_000)
+        val result = nativeTranscribe(model.absolutePath, samples, "es", 4, NativeCallbacks(stop, null) {})
+        if (stop.get()) throw CancellationException()
+        return result.toString(Charsets.UTF_8).trim()
+    }
+
     private suspend fun ensureModel(onProgress: (String) -> Unit) {
         check(directory.isDirectory || directory.mkdirs()) { "No se pudo preparar el transcriptor local." }
         onProgress("Verificando el transcriptor local")
-        if (modelAvailable && sha256(model) == MODEL_SHA256) return
+        if (modelAvailable && sha256(model) == expectedHash) return
         if (model.exists()) check(model.delete()) { "No se pudo reparar el modelo de transcripción." }
         val pending = File.createTempFile("whisper-", ".download", directory)
         var connection: HttpURLConnection? = null
         try {
-            check(directory.usableSpace > MODEL_BYTES + 32L * 1024 * 1024) {
-                "Se necesitan unos 100 MB libres para descargar el transcriptor."
+            check(directory.usableSpace > bytesExpected + 32L * 1024 * 1024) {
+                "Se necesitan unos ${bytesExpected / 1_000_000 + 34} MB libres para descargar el transcriptor."
             }
-            onProgress("Descargando transcriptor local · 0 / 60 MB")
-            val request = URL(MODEL_URL).openConnection() as HttpURLConnection
+            onProgress("Descargando transcriptor local · 0 / ${bytesExpected / 1_000_000} MB")
+            val request = URL(modelUrl).openConnection() as HttpURLConnection
             connection = request
             request.connectTimeout = 20_000
             request.readTimeout = 20_000
@@ -109,16 +129,16 @@ internal class ReferenceTranscriber(context: Context) {
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
-                        require(total <= MODEL_BYTES) { "La descarga del transcriptor no tiene el tamaño esperado." }
+                        require(total <= bytesExpected) { "La descarga del transcriptor no tiene el tamaño esperado." }
                         output.write(buffer, 0, count)
                         hash.update(buffer, 0, count)
                         val mb = total / 1_000_000
                         if (mb != lastMb) {
-                            onProgress("Descargando transcriptor local · $mb / 60 MB")
+                            onProgress("Descargando transcriptor local · $mb / ${bytesExpected / 1_000_000} MB")
                             lastMb = mb
                         }
                     }
-                    require(total == MODEL_BYTES && hash.digest().hex() == MODEL_SHA256) {
+                    require(total == bytesExpected && hash.digest().hex() == expectedHash) {
                         "La descarga del transcriptor está incompleta o dañada. Volvé a intentar."
                     }
                 }
