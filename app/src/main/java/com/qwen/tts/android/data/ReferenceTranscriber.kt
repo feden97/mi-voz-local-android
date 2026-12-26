@@ -90,11 +90,11 @@ internal class ReferenceTranscriber(context: Context, turbo: Boolean = false) {
         nativeLibrary
     }
 
-    fun review(audio: FloatArray, stop: AtomicBoolean): String {
+    fun review(audio: FloatArray, stop: AtomicBoolean, maxThreads: Int): String {
         require(audio.size in 1..(24_000 * 30))
         if (stop.get()) throw CancellationException()
         val samples = ReferenceWave.resample(audio, 24_000)
-        val result = nativeTranscribe(model.absolutePath, samples, "es", 4, NativeCallbacks(stop, null) {})
+        val result = nativeTranscribe(model.absolutePath, samples, "es", maxThreads.coerceIn(1, 4), NativeCallbacks(stop, null) {})
         if (stop.get()) throw CancellationException()
         return result.toString(Charsets.UTF_8).trim()
     }

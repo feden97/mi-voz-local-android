@@ -154,10 +154,14 @@ class GenerationForegroundService : Service() {
         val time = "%d:%02d".format(elapsed / 60L, elapsed % 60L)
         val parts = state?.let { if (it.plannedChunks > 0) "Fragmento ${it.currentChunk.coerceAtLeast(1)}/${it.plannedChunks}" else "Preparando audio" }
             ?: "Preparando generación"
-        val text = listOfNotNull(model, parts, time).joinToString(" · ")
+        val text = listOfNotNull(model, parts, state?.coolingMessage ?: time).joinToString(" · ")
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(if (state?.cancelling == true) "Cancelando generación" else "Mi Voz Local está generando audio")
+            .setContentTitle(when {
+                state?.cancelling == true -> "Cancelando generación"
+                state?.coolingMessage != null -> "La narración continuará al enfriarse"
+                else -> "Mi Voz Local está generando audio"
+            })
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open)

@@ -61,6 +61,9 @@ internal class GenerationDiagnostics(
     private val chunks = JSONArray()
     private val warnings = JSONArray()
     private val events = JSONArray()
+    private var restoredChunks = 0
+    private var restoredSamples = 0L
+    private var restoredMillis = 0L
     private val report = JSONObject()
     private var finished = false
     private val appVisibility = visibilityProvider
@@ -297,6 +300,15 @@ internal class GenerationDiagnostics(
     }
 
     @Synchronized
+    fun restored(samples: Long, nativeMillis: Long) {
+        restoredChunks++
+        restoredSamples = samples
+        restoredMillis = nativeMillis
+        report.getJSONObject("execution").put("restoredChunks", restoredChunks)
+        event("restored_part_$restoredChunks")
+    }
+
+    @Synchronized
     fun chunk(
         index: Int,
         chars: Int,
@@ -307,6 +319,7 @@ internal class GenerationDiagnostics(
         warning: String? = null,
         timings: Map<String, Long?> = emptyMap(),
         observedTimings: Map<String, Long?> = emptyMap(),
+        attemptThreads: List<Int> = emptyList(),
     ) {
         if (chunks.length() >= 1_000) return
         val seconds = if (sampleRate > 0) audioSamples.toDouble() / sampleRate else 0.0
@@ -315,6 +328,7 @@ internal class GenerationDiagnostics(
             .put("audioSeconds", seconds).put("rtfNative", DiagnosticFormatting.rtf(nativeMillis, audioSamples.toLong(), sampleRate) ?: JSONObject.NULL)
             .put("acousticFrames", frames ?: JSONObject.NULL)
         if (warning != null) entry.put("warning", DiagnosticFormatting.safeLabel(warning))
+        if (attemptThreads.isNotEmpty()) entry.put("synthesisThreadsPerAttempt", JSONArray(attemptThreads))
         if (timings.isNotEmpty()) {
             val details = JSONObject()
             timings.forEach { (name, time) -> details.put(DiagnosticFormatting.safeLabel(name), time?.coerceAtLeast(0) ?: JSONObject.NULL) }
@@ -340,7 +354,7 @@ internal class GenerationDiagnostics(
         val output = JSONObject().put("status", DiagnosticFormatting.safeLabel(status)).put("totalMillis", totalMillis)
             .put("sampleCount", sampleCount).put("sampleRate", sampleRate).put("audioSeconds", seconds)
             .put("rtfTotal", DiagnosticFormatting.rtf(totalMillis, sampleCount, sampleRate) ?: JSONObject.NULL)
-            .put("completedChunks", chunks.length()).put("peakObservedPssKiB", peakPssKb)
+            .put("completedChunks", restoredChunks + chunks.length()).put("peakObservedPssKiB", peakPssKb)
             .put("peakObservedNativeHeapBytes", peakNativeBytes)
             .put("highestObservedAndroidThermalStatus", highestThermalStatus ?: JSONObject.NULL)
         if (snapshots.length() >= 2) {
@@ -373,14 +387,14 @@ internal class GenerationDiagnostics(
     @Synchronized
     fun checkpoint() {
         if (!finished) {
-            var samples = 0L
-            var nativeMillis = 0L
+            var samples = restoredSamples
+            var nativeMillis = restoredMillis
             for (i in 0 until chunks.length()) {
                 samples += chunks.getJSONObject(i).optLong("audioSamples")
                 nativeMillis += chunks.getJSONObject(i).optLong("nativeMillis")
             }
             report.put("progress", JSONObject().put("status", "running")
-                .put("completedChunks", chunks.length()).put("completedSampleCount", samples)
+                .put("completedChunks", restoredChunks + chunks.length()).put("completedSampleCount", samples)
                 .put("completedNativeMillis", nativeMillis).put("elapsedMillis", SystemClock.elapsedRealtime() - started)
                 .put("note", "Incomplete journal; only completed chunks recorded. No final output or outcome is implied."))
         }
@@ -500,6 +514,9 @@ internal class GenerationDiagnostics(
             for (i in 0 until chunks.length()) {
                 val chunk = chunks.getJSONObject(i)
                 appendLine("- ${chunk.optInt("index")}: ${chunk.optInt("characters")} caracteres; ${chunk.optLong("nativeMillis")} ms nativos; ${"%.2f".format(Locale.US, chunk.optDouble("audioSeconds"))} s audio")
+                chunk.optJSONArray("synthesisThreadsPerAttempt")?.let {
+                    appendLine("  Hilos de síntesis por intento $it")
+                }
                 if (chunk.has("resolvedSeed")) appendLine("  Semilla efectiva: ${chunk.optLong("resolvedSeed")}")
                 chunk.optJSONObject("phaseMillis")?.let { phase ->
                     appendLine("  Fases nativas (ms): $phase")

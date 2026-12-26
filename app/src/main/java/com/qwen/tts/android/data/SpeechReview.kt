@@ -2,6 +2,7 @@ package com.qwen.tts.android.data
 
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.CancellationException
 
 internal enum class ReviewMode(val label: String) {
     OFF("Sin revisión"), FLAG("Señalar diferencias"), RETRY("Corregir omisiones y repeticiones")
@@ -78,12 +79,26 @@ internal object SpeechReview {
         val message get() = score?.message ?: reason
     }
 
-    fun <T> best(mode: ReviewMode, generate: (Int) -> Take<T>): Take<T> {
+    // Finish the current receipt before propagating a stop during optional work.
+    class PendingStop {
+        private var cause: IllegalStateException? = null
+        fun rethrow() { cause?.let { throw it } }
+
+        fun <T> optional(block: () -> T): T? = try {
+            block()
+        } catch (error: IllegalStateException) {
+            if (error !is NarrationCooling.Timeout && error !is CancellationException) throw error
+            cause = error
+            null
+        }
+    }
+
+    fun <T> best(mode: ReviewMode, stop: PendingStop? = null, generate: (Int) -> Take<T>): Take<T> {
         var best = generate(0)
         if (mode == ReviewMode.RETRY) for (attempt in 1..2) {
             val previous = best.score ?: break
             if (!previous.retry) break
-            val next = generate(attempt)
+            val next = if (stop == null) generate(attempt) else stop.optional { generate(attempt) } ?: break
             val score = next.score ?: break
             if (score.edits < previous.edits ||
                 (score.edits == previous.edits && !score.retry && previous.retry)) best = next

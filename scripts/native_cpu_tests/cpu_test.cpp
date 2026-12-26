@@ -25,7 +25,7 @@ static bool abort_now(void * value) { return *static_cast<bool *>(value); }
 int main() {
     ggml_backend_t backend=ggml_backend_cpu_init();
     int cases=0;
-    for (int threads: {1,2,4}) for (int length: {1,3,127,1024}) {
+    for (int threads: {1,2,4,5,3,5}) for (int length: {1,3,127,1024}) {
         ggml_backend_cpu_set_n_threads(backend,threads);
         ggml_init_params params={16*1024*1024,nullptr,false};
         auto * ctx=ggml_init(params);
@@ -61,6 +61,12 @@ int main() {
         ggml_backend_cpu_set_n_threads(backend,threads==4?2:4);
         check(ggml_backend_graph_plan_compute(backend,plan)==GGML_STATUS_SUCCESS,"standalone plan after resizing pool");
         ggml_backend_graph_plan_free(backend,plan);
+        // Exercise the same cached graph across a thermal reduction and recovery.
+        for (int limit: {5,3,5}) {
+            ggml_backend_cpu_set_n_threads(backend,limit);
+            check(ggml_backend_graph_compute(backend,graph)==GGML_STATUS_SUCCESS,"thermal thread resize");
+            check(std::memcmp(ref->data,fused->data,ggml_nbytes(ref))==0,"Snake after thermal resize");
+        }
         ggml_free(ctx);
     }
     const double started=cpu_ms();std::this_thread::sleep_for(std::chrono::milliseconds(400));
@@ -93,5 +99,5 @@ int main() {
     check(std::memcmp(ref->data,fused->data,ggml_nbytes(ref))==0,"large Snake equivalence");
     std::printf("Host-only 30 graphs: reference/disposable %.2f ms; reference/reused %.2f ms; fused/reused %.2f ms\n",disposable,pooled,fused_ms);
     ggml_backend_free(backend);ggml_free(ctx);
-    std::printf("PASS: %d bit-exact Snake comparisons, threads 1/2/4, pool reuse/abort/ownership; idle CPU %.2f ms / 400 ms\n",cases,idle);
+    std::printf("PASS: %d bit-exact Snake comparisons, threads 1/2/4/5/3/5, pool reuse/abort/ownership; idle CPU %.2f ms / 400 ms\n",cases,idle);
 }

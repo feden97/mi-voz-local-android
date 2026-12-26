@@ -269,6 +269,8 @@ internal data class QwenTtsUiState(
     val etaIncludesDecode: Boolean = false,
     val etaObservedAtMillis: Long = 0,
     val generationPhase: String = "",
+    val coolingMessage: String? = null,
+    val reducedThreads: Int? = null,
     val resultModelName: String? = null,
     val resultGenerationId: Long? = null,
     val resultText: String = "",
@@ -570,24 +572,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 status = if (result.isSuccess) "ONNX verificado" else "Importación interrumpida",
                 snackbarMessage = if (result.isSuccess) "Decodificador listo" else "No se pudo importar el archivo ONNX v1. Revisá el archivo y el espacio libre.") }
         }
-    }
-
-    private fun waitForCooling(diagnostic: GenerationDiagnostics) {
-        val power = getApplication<Application>().getSystemService(android.os.PowerManager::class.java) ?: return
-        val start = SystemClock.elapsedRealtime()
-        var paused = false
-        while (power.currentThermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE) {
-            if (cancelRequested.get()) throw CancellationException("Generación cancelada")
-            if (!paused) {
-                diagnostic.event("thermal_pause")
-                _uiState.update { it.copy(generationPhase = "Pausa por temperatura · se reanuda al enfriarse",
-                    etaLowMillis = null, etaHighMillis = null) }
-                paused = true
-            }
-            check(SystemClock.elapsedRealtime() - start < 300_000L) { "El teléfono sigue caliente. Se detuvo la narración." }
-            Thread.sleep(500)
-        }
-        if (paused) diagnostic.event("thermal_resume")
     }
 
     fun updateBackgroundGeneration(enabled: Boolean) {
@@ -927,7 +911,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val part = resume.restore(index, sink)
                                 nativeMillis += part.millis
                                 if (part.review.isNotBlank()) issues.add(part.review)
-                                diagnostic.event("restored_part_${index + 1}")
+                                diagnostic.restored(sink.sampleCount, nativeMillis)
                                 completed++
                             }
                         } else {
@@ -951,24 +935,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             })
                         }
                     }
+                    val monitor = if (narration) NarrationMonitor(getApplication<Application>(), diagnostic,
+                        threads, cancelRequested::get) { message, limit ->
+                        _uiState.update { it.copy(coolingMessage = message, reducedThreads = limit.takeIf { n -> n < threads },
+                            etaLowMillis = null, etaHighMillis = null) }
+                    } else null
                     if (reviewMode != ReviewMode.OFF && completed < chunks.size) {
                         if (cancelRequested.get()) throw CancellationException()
+                        monitor?.await()
+                        diagnostic.setPhase("preparation")
                         reviewer.prepareReview { phase -> _uiState.update { it.copy(generationPhase = phase) } }
                     }
+                    val pendingStop = SpeechReview.PendingStop()
                     fun <T> assess(index: Int, value: T, audio: FloatArray): SpeechReview.Take<T> {
                         if (reviewMode == ReviewMode.OFF) return SpeechReview.Take(value, null)
                         if (audio.size > 720_000) return SpeechReview.Take(value, null, "supera 30 s, revisar a mano")
-                        if (cancelRequested.get()) throw CancellationException()
-                        waitForCooling(diagnostic)
-                        _uiState.update { it.copy(generationPhase = "Revisando fragmento ${index + 1} con Whisper",
-                            etaLowMillis = null, etaHighMillis = null) }
-                        return try {
-                            val heard = reviewer.review(audio, cancelRequested)
-                            SpeechReview.Take(value, SpeechReview.compare(chunks[index], heard))
-                        } catch (e: Exception) {
-                            if (cancelRequested.get() || e is CancellationException) throw CancellationException()
-                            SpeechReview.Take(value, null, "no se pudo verificar")
-                        }
+                        return pendingStop.optional {
+                            val limit = monitor?.await() ?: threads
+                            diagnostic.setPhase("review")
+                            _uiState.update { it.copy(generationPhase = "Revisando fragmento ${index + 1} con Whisper",
+                                etaLowMillis = null, etaHighMillis = null) }
+                            try {
+                                val heard = reviewer.review(audio, cancelRequested, limit)
+                                SpeechReview.Take(value, SpeechReview.compare(chunks[index], heard))
+                            } catch (e: Exception) {
+                                if (cancelRequested.get() || e is CancellationException) throw CancellationException()
+                                SpeechReview.Take(value, null, "no se pudo verificar")
+                            }
+                        } ?: SpeechReview.Take(value, null, "revisión interrumpida, revisar a mano")
                     }
                     fun savePart(index: Int, audio: FloatArray, millis: Long, seed: Long, note: String) {
                         val at = sink.sampleCount / 24_000
@@ -992,28 +986,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         VoicesCpu.withResidentModel(narration && variant.cosy) {
                             for ((index, chunk) in chunks.withIndex()) {
                                 if (index < completed) continue
-                                if (narration) waitForCooling(diagnostic)
                                 if (cancelRequested.get()) throw CancellationException("Generación cancelada")
-                                _uiState.update { it.copy(currentChunk = index + 1,
-                                    generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
+                                _uiState.update { it.copy(currentChunk = index + 1) }
                                 var elapsed = 0L
-                                val selected = SpeechReview.best(reviewMode) { attempt ->
-                                    if (attempt > 0) waitForCooling(diagnostic)
+                                val attemptThreads = mutableListOf<Int>()
+                                val selected = SpeechReview.best(reviewMode, pendingStop) { attempt ->
+                                    val limit = monitor?.await() ?: threads
+                                    attemptThreads.add(limit)
+                                    diagnostic.setPhase("generate")
+                                    _uiState.update { it.copy(generationPhase = "Generando fragmento ${index + 1}/${chunks.size}") }
                                     val params = sampling.forAttempt(index, attempt)
                                     val start = SystemClock.elapsedRealtime()
-                                    val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, threads, params, index, cosy, language)
+                                    val audio = alternativeAudio(variant, selectedVoice, transcript, chunk, limit, params, index, cosy, language)
                                     elapsed += SystemClock.elapsedRealtime() - start
                                     assess(index, audio to params.seedForChunk(index).toLong(), audio)
                                 }
                                 val (audio, seed) = selected.value
                                 savePart(index, audio, elapsed, seed, selected.message)
-                                diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000)
+                                diagnostic.chunk(index + 1, TextChunks.count(chunk), elapsed, audio.size, 24_000,
+                                    attemptThreads = attemptThreads)
                                 diagnostic.nativeDetails(index + 1, seed, null)
                                 diagnostic.checkpoint()
+                                if (completed < chunks.size) pendingStop.rethrow()
                             }
                         }
                     } else withSynthesisEngine { native ->
-                        val speechVoice = prepareSynthesisVoice(native, variant, selectedVoice, transcript, diagnostic) {
+                        val preparationThreads = monitor?.await() ?: threads
+                        diagnostic.setPhase("preparation")
+                        val speechVoice = prepareSynthesisVoice(native, variant, selectedVoice, transcript, diagnostic, preparationThreads) {
                             backend = native.getActiveBackendName().orEmpty().ifBlank { "Sin confirmar" }
                             diagnostic.setBackend(backend)
                             if (requestedBackend.id == "gpu" && backend.startsWith("CPU", ignoreCase = true)) {
@@ -1029,7 +1029,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         var tails = preferences.getString("$key-tails", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
                         for ((index, chunk) in chunks.withIndex()) {
                             if (index < completed) continue
-                            if (narration) waitForCooling(diagnostic)
                             throwIfCancelRequested(native)
                             Narration.configure(narration && mode == "icl", ort)
                             val chunkStart = SystemClock.elapsedRealtime()
@@ -1038,6 +1037,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             var lastAt = 0L
                             var framesSeen = 0
                             var decodeStartedAt: Long? = null
+                            val attemptThreads = mutableListOf<Int>()
                             _uiState.update { it.copy(currentChunk = index + 1, synthesisFrames = 0,
                                 generationPhase = "Generando fragmento ${index + 1}/${chunks.size}", etaLowMillis = null, etaHighMillis = null) }
                             native.setProgressCallback { frames, maxTokens ->
@@ -1046,29 +1046,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 if (frames > 0) { framesSeen = frames; lastAt = now }
                                 val decoding = maxTokens == -1
                                 if (decoding && decodeStartedAt == null) decodeStartedAt = now
+                                val matchingTails = if (attemptThreads.lastOrNull() == threads) tails else emptyList()
                                 val estimate = if (!decoding) GenerationEstimate.remaining(TextChunks.count(chunk), frames,
-                                    now - firstAt, frames - firstFrame, rates, tails) else null
+                                    now - firstAt, frames - firstFrame, rates, matchingTails) else null
                                 diagnostic.setPhase(if (decoding) "decode" else "generate")
                                 _uiState.update { current -> current.copy(
                                     status = if (cancelRequested.get()) "Cancelación solicitada; esperando al motor" else "Generando audio",
                                     generationPhase = if (decoding) "Decodificando fragmento ${index + 1}/${chunks.size}" else "Generando fragmento ${index + 1}/${chunks.size}",
-                                    etaLowMillis = if (decoding) tails.minOrNull()?.times(0.75)?.toLong() else estimate?.lowMillis,
-                                    etaHighMillis = if (decoding) tails.maxOrNull()?.times(1.5)?.toLong() else estimate?.highMillis,
-                                    etaIncludesDecode = tails.isNotEmpty(), etaObservedAtMillis = current.operationElapsedMillis,
+                                    etaLowMillis = if (decoding) matchingTails.minOrNull()?.times(0.75)?.toLong() else estimate?.lowMillis,
+                                    etaHighMillis = if (decoding) matchingTails.maxOrNull()?.times(1.5)?.toLong() else estimate?.highMillis,
+                                    etaIncludesDecode = matchingTails.isNotEmpty(), etaObservedAtMillis = current.operationElapsedMillis,
                                     synthesisFrames = frames, maxAudioTokens = if (maxTokens >= 0) maxTokens else current.maxAudioTokens) }
                             }
                             var callMillis = 0L
                             var spent = 0L
                             var nativeCallStartedAt = 0L
                             var nativeCallReturnedAt = 0L
-                            val selected = SpeechReview.best(reviewMode) { attempt ->
+                            val selected = SpeechReview.best(reviewMode, pendingStop) { attempt ->
+                                val limit = monitor?.await() ?: threads
+                                if (monitor != null) check(native.setCpuThreads(limit)) { "No se pudo ajustar la carga de CPU." }
+                                attemptThreads.add(limit)
+                                diagnostic.setPhase("generate")
                                 if (attempt > 0) {
-                                    waitForCooling(diagnostic)
                                     diagnostic.event("review_retry_${index + 1}_$attempt")
                                     framesSeen = 0
                                     firstAt = 0L
                                     decodeStartedAt = null
                                     Narration.configure(narration && mode == "icl", ort)
+                                    _uiState.update { it.copy(generationPhase = "Reintentando fragmento ${index + 1}/${chunks.size}") }
                                 }
                                 throwIfCancelRequested(native)
                                 val params = QwenEngine.NativeParams(languageId = language, temperature = sampling.temperature,
@@ -1096,6 +1101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             savePart(index, audio, spent, result.resolvedSeed, selected.message)
                             diagnostic.chunk(index + 1, TextChunks.count(chunk), spent, audio.size, result.sampleRate,
                                 framesSeen, if (truncated) "acoustic_token_limit_reached" else null,
+                                attemptThreads = attemptThreads,
                                 timings = mapOf("tokenize" to result.tokenizeMs, "encode" to result.encodeMs,
                                     "generate" to result.generateMs, "decode" to result.decodeMs,
                                     "decodeGraphCompute" to result.decodeGraphComputeMs),
@@ -1104,10 +1110,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     "afterDecodeEvent" to decodeStartedAt?.let { nativeCallReturnedAt - it }))
                             diagnostic.nativeDetails(index + 1, result.resolvedSeed, result.nativeTimingsJson)
                             diagnostic.checkpoint()
+                            if (completed < chunks.size) pendingStop.rethrow()
                             if (truncated) { diagnostic.warning("Se alcanzó el límite acústico; se detuvo el trabajo para evitar omisiones silenciosas."); break }
                             val duration = audio.size.toDouble() / result.sampleRate
                             rates = (rates + TextChunks.count(chunk) / duration).takeLast(5)
-                            if (lastAt > chunkStart) tails = (tails + (nativeCallReturnedAt - lastAt).coerceAtLeast(0)).takeLast(5)
+                            if (attemptThreads.last() == threads && lastAt > chunkStart)
+                                tails = (tails + (nativeCallReturnedAt - lastAt).coerceAtLeast(0)).takeLast(5)
                             preferences.edit().putString("$key-rates", rates.joinToString(",")).putString("$key-tails", tails.joinToString(",")).apply()
                             diagnostic.capture("chunk_saved", true)
                         }
@@ -1117,7 +1125,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } finally {
                     sampleCount = writer?.sampleCount ?: 0L
                     runCatching { writer?.close() }.onFailure { if (problem == null) problem = it }
-                    _uiState.update { it.copy(canCancel = false, cancelling = false, generationPhase = "Guardando resultado y registro") }
+                    _uiState.update { it.copy(canCancel = false, cancelling = false, coolingMessage = null, reducedThreads = null,
+                        generationPhase = "Guardando resultado y registro") }
                     status = when {
                         truncated -> "truncated"
                         completed == chunks.size -> "completed"
@@ -1781,15 +1790,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         voice: VoiceProfileEntity?,
         transcript: String,
         diagnostic: GenerationDiagnostics? = null,
+        threads: Int = selectedCpuThreadCount(),
         onModelReady: () -> Unit = {},
     ): SynthesisVoice {
         val preparation = SystemClock.elapsedRealtime()
         val prompt = voice?.takeIf { transcript.isNotBlank() }?.let {
-            prepareIclPrompt(native, variant, File(it.referenceWavPath), transcript)
+            prepareIclPrompt(native, variant, File(it.referenceWavPath), transcript, threads = threads)
         }
         diagnostic?.stage("voice_prompt_preparation", SystemClock.elapsedRealtime() - preparation)
         throwIfCancelRequested(native)
-        ensureEngineLoaded(variant, diagnostic)
+        ensureEngineLoaded(variant, diagnostic, threads)
         throwIfCancelRequested(native)
         diagnostic?.stage("preparation_and_load", SystemClock.elapsedRealtime() - preparation)
         onModelReady()
@@ -1797,14 +1807,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return SynthesisVoice(prompt, embedding)
     }
 
-    private fun loadReferenceEncoder(native: QwenEngine, variant: ModelVariant) {
+    private fun loadReferenceEncoder(native: QwenEngine, variant: ModelVariant, threads: Int = selectedCpuThreadCount()) {
         variant.files.forEach { file ->
             check(isVerifiedModelFile(File(modelDirectory(variant), file.name), file)) {
                 "El modelo no está verificado. Descargalo en Estudio o reparalo en Ajustes → Almacenamiento de modelos."
             }
         }
         configureBackend(native)
-        native.setCpuThreads(selectedCpuThreadCount())
+        native.setCpuThreads(threads)
         // This call unloads the transformer/decoder; ensureEngineLoaded must run before synthesis.
         _uiState.update { it.copy(loaded = false, supportsCloning = null, status = "Cargando encoder de referencia") }
         check(native.loadIclPromptEncoder(modelDirectory(variant).absolutePath, variant.talkerName)) {
@@ -1818,12 +1828,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reference: File,
         transcript: String,
         encoderReady: Boolean = false,
+        threads: Int = selectedCpuThreadCount(),
     ): File {
         throwIfCancelRequested(native)
         _uiState.update { it.copy(generationPhase = "Preparando la voz de referencia") }
         val prompt = VoicePromptFiles.promptFile(reference, variant.id, transcript)
         if (prompt.isFile && prompt.length() > 0L) return prompt
-        if (!encoderReady) loadReferenceEncoder(native, variant)
+        if (!encoderReady) loadReferenceEncoder(native, variant, threads)
         _uiState.update { it.copy(status = "Preparando ICL: audio y transcripción") }
         val pending = File(prompt.parentFile, ".${prompt.name}.${UUID.randomUUID()}.tmp")
         try {
@@ -1840,7 +1851,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return prompt
     }
 
-    private fun ensureEngineLoaded(variant: ModelVariant, diagnostics: GenerationDiagnostics? = null): QwenEngine {
+    private fun ensureEngineLoaded(variant: ModelVariant, diagnostics: GenerationDiagnostics? = null,
+                                   threads: Int = selectedCpuThreadCount()): QwenEngine {
         if (!_uiState.value.loaded) {
             val checkStarted = SystemClock.elapsedRealtime()
             _uiState.update { it.copy(generationPhase = "Verificando modelo") }
@@ -1853,7 +1865,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val native = engine ?: QwenEngine().also { engine = it }
         configureBackend(native)
-        val threads = selectedCpuThreadCount()
         native.setCpuThreads(threads)
         if (!_uiState.value.loaded) {
             val loadStarted = SystemClock.elapsedRealtime()
@@ -3135,10 +3146,11 @@ private fun SettingsScreen(viewModel: MainViewModel) {
                     Text("Narración larga", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     Switch(checked = state.narration, onCheckedChange = viewModel::updateNarration, enabled = !state.busy)
                 }
-                Text("En textos de varios fragmentos, pausa si el teléfono se calienta y reutiliza la parte común de la voz en Qwen con transcripción. CosyVoice mantiene el modelo cargado hasta terminar el trabajo.",
+                Text("En textos de varios fragmentos, Qwen reutiliza la parte común de la voz con transcripción. CosyVoice reutiliza el modelo mientras se mantenga la misma cantidad de hilos.",
                     style = MaterialTheme.typography.bodySmall)
                 if (state.narration) {
                     Text("Cada fragmento terminado se guarda en el teléfono. Si se interrumpe el trabajo, podés reanudarlo en Estudio.", style = MaterialTheme.typography.bodySmall)
+                    Text("Entre fragmentos, la app reduce la carga si el teléfono se calienta. Si la batería llega a 38 °C o Android indica calor moderado, espera hasta cinco minutos para continuar.", style = MaterialTheme.typography.bodySmall)
                     HorizontalDivider()
                     Text("Revisión de lectura · Español", style = MaterialTheme.typography.titleMedium)
                     Text("Solo en narraciones de varios fragmentos con español seleccionado. La revisión puede confundir pronunciaciones y nombres.", style = MaterialTheme.typography.bodySmall)
@@ -3460,8 +3472,16 @@ private fun ResultPanel(state: QwenTtsUiState, onEditAudio: () -> Unit, onJson: 
 internal fun GenerationStats(state: QwenTtsUiState) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        Text(if (state.cancelling) "Esperando que se detenga el motor…" else state.generationPhase.ifBlank { state.status },
+        Text(if (state.cancelling) "Esperando que se detenga el motor…" else state.coolingMessage ?: state.generationPhase.ifBlank { state.status },
             style = MaterialTheme.typography.labelLarge)
+        if (!state.cancelling) {
+            if (state.coolingMessage != null) {
+                Text("Se reanuda al enfriarse. Si pasan cinco minutos, podés retomarla en Estudio.",
+                    style = MaterialTheme.typography.bodySmall)
+            } else state.reducedThreads?.let {
+                Text("Carga reducida por temperatura · $it hilos de síntesis", style = MaterialTheme.typography.bodySmall)
+            }
+        }
         val elapsed = "Transcurrido ${formatDuration(state.operationElapsedMillis)}"
         var estimate: String? = null
         if (!state.cancelling) {

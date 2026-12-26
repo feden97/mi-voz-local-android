@@ -37,6 +37,7 @@ struct Call {
 using Model = unique_ptr<cosyvoice_context, decltype(&cosyvoice_free)>;
 // One synchronous narration on a single IO worker. Never store a JNI local reference here.
 thread_local Model resident{nullptr, cosyvoice_free};
+thread_local int resident_threads = 0;
 thread_local bool keep_model = false;
 
 struct SegmentNoise {
@@ -96,6 +97,9 @@ vector<float> cosy(const Call& call, const string& dir, vector<float>& ref,
     params.n_workers=1;
     params.diffusion_steps=steps;
     SegmentNoise noise{mt19937(call.seed), {}};
+    // CosyVoice fixes the worker count at load time. Free the previous model
+    // before changing it so two copies cannot overlap in memory.
+    if (resident_threads != call.threads) resident.reset();
     Model model = std::move(resident);
     if (model) {
         // Recreate the fresh model's sampler and HiFT initialization for this seed.
@@ -132,6 +136,7 @@ vector<float> cosy(const Call& call, const string& dir, vector<float>& ref,
         cosyvoice_set_stage_callback(model.get(), nullptr, nullptr);
         cosyvoice_set_noise_callback(model.get(), nullptr, nullptr);
         resident = std::move(model);
+        resident_threads = call.threads;
     }
     return result;
 }

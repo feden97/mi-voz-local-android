@@ -2,6 +2,7 @@ package com.qwen.tts.android.data
 
 import java.io.File
 import java.util.Properties
+import java.util.concurrent.CancellationException
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -45,6 +46,42 @@ class NarrationRecoveryTest {
         StreamingWavWriter(temp.newFile()).use {
             assertThrows(IllegalStateException::class.java) { job.restore(0, it) }
             assertEquals(0L, it.sampleCount)
+        }
+    }
+
+    @Test fun coolingTimeoutBeforeReviewKeepsGeneratedAudioAndReceipt() {
+        val root = temp.newFolder("narration-jobs")
+        val job = NarrationJob.create(root, listOf("a", "b"), Properties())
+        val stop = SpeechReview.PendingStop()
+        val audio = floatArrayOf(0.5f)
+        val take = SpeechReview.best(ReviewMode.RETRY, stop) { attempt ->
+            assertEquals(0, attempt)
+            stop.optional<SpeechReview.Take<FloatArray>> { throw NarrationCooling.Timeout() }
+                ?: SpeechReview.Take(audio, null, "revisar a mano")
+        }
+        job.commit(0, take.value, 50, 10, take.message)
+        assertThrows(NarrationCooling.Timeout::class.java) { stop.rethrow() }
+        val restored = NarrationJob.pending(root).single()
+        assertEquals(1, restored.completed)
+        StreamingWavWriter(temp.newFile()).use {
+            assertEquals("revisar a mano", restored.restore(0, it).review)
+            assertEquals(1L, it.sampleCount)
+        }
+    }
+
+    @Test fun optionalRetryPreservesBestTakeButInitialStopAndUnrelatedErrorsPropagate() {
+        val stop = SpeechReview.PendingStop()
+        val best = SpeechReview.best(ReviewMode.RETRY, stop) { attempt ->
+            if (attempt == 2) throw CancellationException()
+            SpeechReview.Take(attempt, SpeechReview.Score(3 - attempt, 2, 0, false))
+        }
+        assertEquals(1, best.value)
+        assertThrows(CancellationException::class.java) { stop.rethrow() }
+        assertThrows(CancellationException::class.java) {
+            SpeechReview.best<Int>(ReviewMode.RETRY, SpeechReview.PendingStop()) { throw CancellationException() }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            SpeechReview.PendingStop().optional<Unit> { error("unrelated failure") }
         }
     }
 
